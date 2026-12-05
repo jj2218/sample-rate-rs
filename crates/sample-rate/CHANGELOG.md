@@ -1,0 +1,25 @@
+# Changelog
+
+One section per release, newest first. The release commit in the repository carries the
+section of each crate it releases.
+
+## 0.1.0 (2026-12-05)
+First release: sample rate conversion, ported from libsamplerate 0.2.2 (Secret Rabbit Code),
+its output bit for bit the C's (built strict-IEEE) on x86-64 and aarch64.
+- The five converters (`ConverterType`: best, medium and fastest sinc, zero-order hold,
+  linear), any channel count, ratios 1/256 to 256 changed between calls (varispeed).
+- `Resampler` (`src_process`: `process`, `set_ratio`, `reset`, `Clone`), `CallbackResampler`
+  (`src_callback_read`: `read(output, ratio)`), `convert_into` (`src_simple`), `convert(input,
+  from_rate, to_rate, converter, channels)` (a whole signal, its output sized by
+  `output_frames_max`), the 16- and 32-bit PCM conversions (panicking on a length mismatch, as
+  `copy_from_slice`).
+- `Error` carries its detail (`BadChannelCount { channels, max }`, `PartialFrame { samples,
+  channels }`, `ConverterNotCompiled(converter)`, `Ended`, …; `code()` is the C's number) and
+  is `#[non_exhaustive]`. Input that is not whole frames, input after the end of a stream
+  (until `reset`) and a NaN ratio are errors.
+- Six defects of the C absent (reads before the input and before the buffer, a callback read
+  that never returns, NaN ratios, zero channels, over 2^31 samples per call).
+- Each sinc converter's coefficient table behind a cargo feature (`sinc-best`, `sinc-medium`,
+  `sinc-fastest`, all on by default). No dependencies; Rust 1.88 or later. Two AVX2 tap kernels
+  (gather, polyphase) picked at run time on x86-64, whose polyphase tables are built once per
+  process (best quality: ~4 ms, 1.36 MB); `process` never allocates. 32-bit x86 needs SSE2.

@@ -1,0 +1,34 @@
+[package]
+name = "sample-rate"
+version = "0.1.0"
+description = "Pure-Rust port of libsamplerate (Secret Rabbit Code): sinc, zero-order-hold and linear sample rate converters, bit-exact with the C"
+keywords = ["resampler", "sample-rate", "libsamplerate", "resampling", "audio"]
+categories = ["multimedia::audio", "algorithms"]
+readme = "README.md"
+# The spike test and the benches need the C oracle (a dev-only path crate): not packaged; the
+# oracle-free tests (upstream's, robust) are, for packagers' `cargo test`.
+exclude = ["tests/spike.rs", "benches/"]
+edition.workspace = true
+rust-version.workspace = true
+license = "BSD-2-Clause"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["sinc-best", "sinc-medium", "sinc-fastest"]
+# Each sinc converter's coefficient table (best 1.4 MB, medium 90 KB, fastest 10 KB in the
+# binary); without it, the constructors return `Error::ConverterNotCompiled` for that converter, as the
+# C built without it does.
+sinc-best = []
+sinc-medium = []
+sinc-fastest = []
+
+[dev-dependencies]
+libsamplerate-sys = { path = "../libsamplerate-sys" }
+rustfft = "6"
+
+[[bench]]
+name = "codec"
+harness = false

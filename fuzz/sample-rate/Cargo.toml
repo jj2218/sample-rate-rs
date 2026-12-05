@@ -1,0 +1,35 @@
+[package]
+name = "sample-rate-fuzz"
+version = "0.0.0"
+description = "cargo-fuzz targets for sample-rate (nightly, `just fuzz` only; not part of the stable workspace)"
+publish = false
+edition = "2024"
+license = "BSD-2-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sample-rate = { path = "../../crates/sample-rate" }
+libsamplerate-sys = { path = "../../crates/libsamplerate-sys" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+# Its own workspace: kept out of the stable one (`just check`, CI).
+[workspace]
+
+[[bin]]
+name = "lsr_api"
+path = "fuzz_targets/lsr_api.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsr_vs_c"
+path = "fuzz_targets/lsr_vs_c.rs"
+test = false
+doc = false
+bench = false

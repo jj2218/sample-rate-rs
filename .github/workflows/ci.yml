@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# check: what builds without the downloaded oracle (guard, format, the library on x86-64 and
+# aarch64, portable and at its minimum Rust version, without its features, docs, the package
+# and its tests from the `.crate`). test: `just test`, against libsamplerate 0.2.2 (downloaded
+# from its GitHub release and SHA-verified, cached by the scripts that pin it).
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Installs the toolchain, components and targets pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: extractions/setup-just@v4
+      - run: just rules fmt-check msrv
+      - run: cargo clippy -p sample-rate --lib --locked -- -D warnings
+      - run: RUSTFLAGS="--cfg portable" cargo clippy -p sample-rate --lib --locked -- -D warnings
+      - run: cargo clippy -p sample-rate --lib --locked --no-default-features -- -D warnings
+      - run: cargo clippy -p sample-rate --lib --locked --target aarch64-unknown-linux-gnu -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p sample-rate --no-deps --locked
+      - run: bash scripts/package-test.sh sample-rate
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: extractions/setup-just@v4
+      - uses: actions/cache@v4
+        with:
+          path: .cache
+          key: downloads-${{ hashFiles('scripts/libsamplerate.sh', 'scripts/fetch.sh') }}
+      - run: just test

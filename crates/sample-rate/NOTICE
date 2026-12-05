@@ -1,0 +1,8 @@
+sample-rate: a Rust port of libsamplerate 0.2.2 (Secret Rabbit Code).
+
+This product includes software derived from libsamplerate
+(https://github.com/libsndfile/libsamplerate): its converters (src/samplerate.c, src_sinc.c,
+src_linear.c, src_zoh.c), its filter coefficient tables (fastest_coeffs.h, mid_qual_coeffs.h,
+high_qual_coeffs.h) and, in the tests, its test programs:
+  Copyright (c) 2002-2021 Erik de Castro Lopo <erikd@mega-nerd.com>
+  Licensed under the BSD 2-Clause License (see LICENSE).

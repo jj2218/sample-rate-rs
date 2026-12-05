@@ -1,0 +1,15 @@
+[package]
+name = "libsamplerate-sys"
+version = "0.0.0"
+description = "Test/bench oracle only: libsamplerate 0.2.2 (BSD-2) from .cache/libsamplerate, strict IEEE float; on x86-64 also built with Debian's flags and with -march=x86-64-v3 (the speed bar)"
+publish = false
+edition.workspace = true
+license = "BSD-2-Clause"
+repository.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+# FFI to C: deliberately without the workspace lints (unsafe_code = "deny"); the empty table
+# says so and silences cargo's missing-lints-inheritance warning.
+[lints]

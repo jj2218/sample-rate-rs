@@ -1,0 +1,6 @@
+/target/
+/fuzz/*/target/
+/fuzz/*/artifacts/
+/fuzz/*/corpus/
+# Downloaded oracle: libsamplerate 0.2.2's release tarball. Never commit.
+/.cache
