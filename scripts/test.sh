@@ -86,6 +86,13 @@ skips() {
 }
 rc=0
 pids=()
+# Every target dir made first, one by one: cargo creates a missing one atomically (a temp dir
+# beside it, renamed), and the parallel builds below raced on that under a fresh `target/`
+# (vorbis-enc-rs CI, 2026-12-05: "No such file or directory ... target/sse41XXXXXX").
+for c in "${configs[@]}"; do
+    IFS='|' read -r _ _ dir _ <<<"$c"
+    mkdir -p "$dir"
+done
 for c in "${configs[@]}"; do
     IFS='|' read -r name flags dir args <<<"$c"
     build "$name" "$flags" "$dir" "$args" &
