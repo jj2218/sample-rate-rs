@@ -41,10 +41,9 @@ Measured, with the recipe that reproduces each number, in
 - **Six defects of the C absent** (a read before the input, a read that never returns, NaN
   ratios, zero channels, over 2^31 samples per call, a read before the buffer when the ratio
   falls): see the results page.
-- **Faster than libsamplerate** as distributions build it (`-O2`): 1.5–3.8× per converter
+- **Faster than libsamplerate** as distributions build it (`-O2`): 1.5–4.6× per converter
   and channel count (1, 2, 4, 6, 8), 44.1 to 48 kHz on x86-64 with AVX2 (picked at run
-  time); 1.2–3.4× vs its fastest build (`-O3 -march=x86-64-v3`) up to 6 channels, the sinc
-  converters at 8 channels on par (0.95–1.9×). Without AVX2 (1 and 2 channels): 1.03–1.71×
+  time); 1.2–4.1× vs its fastest build (`-O3 -march=x86-64-v3`). Without AVX2 (1 and 2 channels): 1.03–1.71×
   vs `-O2` (in cycles).
 
 ## Scope

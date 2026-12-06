@@ -44,41 +44,41 @@ run time). "deb": libsamplerate built with Debian's flags (`-O2`, what distribut
 
 | converter | channels | Rust | deb | v3 | vs deb | vs v3 |
 |---|---:|---:|---:|---:|---:|---:|
-| best sinc | 1 | 22.21 | 81.25 | 80.83 | **3.63×** | **3.35×** |
-| best sinc | 2 | 28.75 | 103.09 | 89.83 | **3.59×** | **3.23×** |
-| best sinc | 4 | 33.62 | 116.80 | 87.14 | **3.35×** | **2.59×** |
-| best sinc | 6 | 50.00 | 187.87 | 102.10 | **3.78×** | **2.05×** |
-| best sinc | 8 | 143.24 | 227.01 | 147.16 | **1.58×** | **1.03×** |
-| medium sinc | 1 | 10.45 | 30.77 | 25.95 | **2.55×** | **2.52×** |
-| medium sinc | 2 | 14.78 | 32.12 | 32.80 | **2.23×** | **2.29×** |
-| medium sinc | 4 | 15.09 | 40.78 | 30.10 | **2.70×** | **1.99×** |
-| medium sinc | 6 | 21.44 | 66.82 | 36.44 | **3.03×** | **1.60×** |
-| medium sinc | 8 | 56.87 | 90.77 | 50.47 | **1.60×** | 0.95× |
-| fastest sinc | 1 | 7.76 | 12.73 | 12.13 | **1.64×** | **1.56×** |
-| fastest sinc | 2 | 8.26 | 15.11 | 15.00 | **1.83×** | **1.82×** |
-| fastest sinc | 4 | 10.20 | 17.34 | 14.95 | **1.73×** | **1.47×** |
-| fastest sinc | 6 | 12.86 | 29.17 | 15.51 | **2.27×** | **1.21×** |
-| fastest sinc | 8 | 21.15 | 32.77 | 39.65 | **1.53×** | **1.88×** |
-| zero-order hold | 1 | 0.64 | 1.14 | 1.42 | **1.75×** | **2.01×** |
-| zero-order hold | 2 | 0.85 | 1.37 | 1.50 | **1.71×** | **1.95×** |
-| zero-order hold | 4 | 0.76 | 1.68 | 1.61 | **2.20×** | **2.11×** |
-| zero-order hold | 6 | 0.84 | 1.80 | 1.90 | **2.14×** | **2.10×** |
-| zero-order hold | 8 | 1.06 | 2.12 | 1.65 | **1.99×** | **1.84×** |
-| linear | 1 | 1.00 | 1.36 | 1.55 | **1.53×** | **1.54×** |
-| linear | 2 | 1.14 | 1.74 | 1.77 | **1.46×** | **1.55×** |
-| linear | 4 | 1.22 | 2.04 | 1.79 | **1.69×** | **1.63×** |
-| linear | 6 | 1.37 | 2.29 | 1.76 | **1.55×** | **1.32×** |
-| linear | 8 | 1.51 | 2.35 | 1.96 | **1.55×** | **1.30×** |
+| best sinc | 1 | 42.04 | 192.03 | 174.07 | **4.57×** | **4.14×** |
+| best sinc | 2 | 52.56 | 218.82 | 198.38 | **4.16×** | **3.77×** |
+| best sinc | 4 | 65.16 | 265.74 | 194.58 | **4.08×** | **2.99×** |
+| best sinc | 6 | 99.88 | 444.78 | 225.17 | **4.45×** | **2.25×** |
+| best sinc | 8 | 210.57 | 521.11 | 323.68 | **2.47×** | **1.54×** |
+| medium sinc | 1 | 16.56 | 46.29 | 46.58 | **2.80×** | **2.81×** |
+| medium sinc | 2 | 21.25 | 56.44 | 50.28 | **2.66×** | **2.37×** |
+| medium sinc | 4 | 24.57 | 67.39 | 53.55 | **2.74×** | **2.18×** |
+| medium sinc | 6 | 37.83 | 123.22 | 59.40 | **3.26×** | **1.57×** |
+| medium sinc | 8 | 52.44 | 138.40 | 87.61 | **2.64×** | **1.67×** |
+| fastest sinc | 1 | 11.41 | 20.20 | 19.30 | **1.77×** | **1.69×** |
+| fastest sinc | 2 | 13.37 | 25.05 | 22.47 | **1.87×** | **1.68×** |
+| fastest sinc | 4 | 15.50 | 29.09 | 22.08 | **1.88×** | **1.42×** |
+| fastest sinc | 6 | 19.23 | 53.68 | 27.44 | **2.79×** | **1.43×** |
+| fastest sinc | 8 | 24.79 | 62.98 | 77.32 | **2.54×** | **3.12×** |
+| zero-order hold | 1 | 1.05 | 1.74 | 1.82 | **1.66×** | **1.73×** |
+| zero-order hold | 2 | 1.07 | 1.91 | 1.96 | **1.79×** | **1.83×** |
+| zero-order hold | 4 | 1.08 | 1.99 | 2.08 | **1.84×** | **1.93×** |
+| zero-order hold | 6 | 1.22 | 2.28 | 2.28 | **1.87×** | **1.87×** |
+| zero-order hold | 8 | 1.33 | 2.45 | 2.36 | **1.84×** | **1.77×** |
+| linear | 1 | 1.16 | 1.94 | 1.88 | **1.67×** | **1.62×** |
+| linear | 2 | 1.36 | 2.11 | 2.14 | **1.55×** | **1.57×** |
+| linear | 4 | 1.39 | 2.47 | 2.31 | **1.78×** | **1.66×** |
+| linear | 6 | 1.78 | 2.70 | 2.47 | **1.52×** | **1.39×** |
+| linear | 8 | 2.11 | 3.20 | 2.58 | **1.52×** | **1.22×** |
 
-Measured 2026-12-05 on an i7-12700H held at a 1.2 GHz clock (power saving: times ~1.5× the
-2026-11-22 run's, ratios within ±0.3 over the runs). Upsampling, the sinc converters use
+Measured 2026-12-05 (0.1.1) on an i7-12700H in power saving (absolute times vary between
+sessions, up to ~2× the 2026-11-22 run's; ratios within ±0.3 over the runs). Upsampling, the sinc converters use
 polyphase rows (each converter type's table reordered once per process when its first converter
 is created on an AVX2 machine: best +1.36 MB, medium +90 KB, fastest +10 KB). Zero-order hold
 and linear run fixed 4/6/8-channel layouts that LLVM vectorises (linear 6 channels 1.38× its
-previous time, interleaved A/B). The one loss: the sinc converters at 8 channels (their generic
-path, no lanes: medium 0.95×, best 1.03× vs v3). Downsampling (`BENCH_RATIO=0.91875`, medians
+previous time, interleaved A/B); so do the sinc converters at 8 channels since 0.1.1 (best
+1.57×, medium 1.84× their 0.1.0 time; 0.95–1.03× → 1.54–3.12× vs v3). Downsampling (`BENCH_RATIO=0.91875`, medians
 of 3 runs, noisier): the sinc converters at 1–6 channels 1.59–2.79× vs deb, 1.21–1.94× vs v3,
-at 8 channels 1.33–1.78× vs deb, 0.95–0.97× vs v3; zero-order hold and linear 1.07–1.88× vs deb,
+at 8 channels 2.57–2.79× vs deb, 1.54–1.67× vs v3 (0.1.1; 0.1.0: 0.95–0.97×); zero-order hold and linear 1.07–1.88× vs deb,
 1.18–2.23× vs v3. Without AVX2 (the portable build: `--cfg portable`, cycles, 2026-11-21, 1
 and 2 channels): the sinc converters 1.03–1.11× vs deb, zero-order hold and linear 1.31–1.71×.
 aarch64: no lane kernel yet, unmeasured.

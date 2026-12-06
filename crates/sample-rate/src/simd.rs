@@ -152,7 +152,8 @@ impl Kernel for Poly {
     ) -> usize {
         let Self(avx2, t) = self;
         let blocks = m / 4;
-        if blocks == 0 {
+        // no kernel for other layouts (8 channels: the scalar loop): skip the table lookups
+        if blocks == 0 || !matches!(CH, 1 | 2 | 4 | 6) {
             return 0;
         }
         if increment as usize != t.increment << SHIFT_BITS {

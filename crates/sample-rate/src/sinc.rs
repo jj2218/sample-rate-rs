@@ -429,6 +429,7 @@ pub(crate) fn sinc_vari_process(
         2 => p::<2>(st, filter, data),
         4 => p::<4>(st, filter, data),
         6 => p::<6>(st, filter, data),
+        8 => p::<8>(st, filter, data),
         _ => p::<0>(st, filter, data),
     }
 }

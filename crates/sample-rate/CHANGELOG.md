@@ -3,6 +3,11 @@
 One section per release, newest first. The release commit in the repository carries the
 section of each crate it releases.
 
+## 0.1.1 (2026-12-05)
+- Faster: the sinc converters at 8 channels run a fixed layout (best 1.57×, medium 1.84× the
+  0.1.0 time; now 1.5–3.1× libsamplerate's fastest build, was 0.95–1.03×). Output unchanged,
+  bit for bit the C's.
+
 ## 0.1.0 (2026-12-05)
 First release: sample rate conversion, ported from libsamplerate 0.2.2 (Secret Rabbit Code),
 its output bit for bit the C's (built strict-IEEE) on x86-64 and aarch64.

@@ -1,6 +1,6 @@
 [package]
 name = "sample-rate"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pure-Rust port of libsamplerate (Secret Rabbit Code): sinc, zero-order-hold and linear sample rate converters, bit-exact with the C"
 keywords = ["resampler", "sample-rate", "libsamplerate", "resampling", "audio"]
 categories = ["multimedia::audio", "algorithms"]
