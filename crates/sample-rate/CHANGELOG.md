@@ -3,7 +3,18 @@
 One section per release, newest first. The release commit in the repository carries the
 section of each crate it releases.
 
+## 0.1.2 (2026-12-29)
+The output is unchanged, bit for bit.
+
+Changed
+- Documented: below a ratio of 1/192 the sinc converters can leave out the end of the signal, as
+  the C does, when the input ends in a large call (up to 44 output frames measured). Input passed
+  in calls of at most 512 frames loses nothing.
+- Less `unsafe` in the AVX2 kernels: loads and stores go through checked array references.
+- The crate ships more tests that need no C code (the public API's, `reset`).
+
 ## 0.1.1 (2026-12-05)
+Changed
 - Faster: the sinc converters at 8 channels run a fixed layout (best 1.57×, medium 1.84× the
   0.1.0 time; now 1.5–3.1× libsamplerate's fastest build, was 0.95–1.03×). Output unchanged,
   bit for bit the C's.

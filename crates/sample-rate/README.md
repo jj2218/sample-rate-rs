@@ -43,8 +43,8 @@ Measured, with the recipe that reproduces each number, in
   falls): see the results page.
 - **Faster than libsamplerate** as distributions build it (`-O2`): 1.5–4.6× per converter
   and channel count (1, 2, 4, 6, 8), 44.1 to 48 kHz on x86-64 with AVX2 (picked at run
-  time); 1.2–4.1× vs its fastest build (`-O3 -march=x86-64-v3`). Without AVX2 (1 and 2 channels): 1.03–1.71×
-  vs `-O2` (in cycles).
+  time); 1.2–4.1× vs its fastest build (`-O3 -march=x86-64-v3`). Without AVX2 (1 and 2 channels):
+  1.03–1.71× vs `-O2` (in cycles).
 
 ## Scope
 libsamplerate's full, simple (`convert_into`) and callback APIs, clone, reset, set_ratio, and
@@ -55,7 +55,15 @@ itself never allocates). The C's errors for null pointers, overlapping buffers a
 mode cannot occur. Where the C misbehaves, the port differs: the six defects on the results page are
 absent, and input that is not whole frames, input after the end of a stream (until `reset`) and
 a NaN ratio are errors; errors carry their detail (`code()` is the C's number). `convert`
-converts a whole signal in one call. Needs Rust 1.88 or later. Bit-identical output is tested on
+converts a whole signal in one call.
+
+**Below a ratio of 1/192** the sinc converters can leave out the end of the signal, as the C
+does: when the input ends in a large call, up to 44 of the last output frames (measured) never
+come, though all input is reported used. Input passed in calls of at most 512 frames loses
+nothing; `convert` and `convert_into` pass it all at once. Zero-order hold and linear are not
+affected.
+
+Needs Rust 1.88 or later. Bit-identical output is tested on
 Linux (x86-64, aarch64); the converters and the PCM helpers call no libm function (only exact
 rounding), so the output does not depend on the platform's libm. 32-bit x86 needs SSE2 (x87
 floats are refused at compile time).

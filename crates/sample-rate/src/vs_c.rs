@@ -29,37 +29,11 @@ mod testutil;
 use libsamplerate_sys::{self as lsr, internal as raw};
 use std::ffi::{c_int, c_long};
 
-/// An owned C state.
-struct C(*mut lsr::SrcState);
+/// An owned C state (the strict copy).
+type C = lsr::State;
 
-impl C {
-    fn new(conv: ConverterType, ch: usize) -> Self {
-        let mut e = 0;
-        // SAFETY: plain constructor; the result is checked.
-        let p = unsafe { lsr::src_new(conv.index(), ch as c_int, &mut e) };
-        assert!(!p.is_null() && e == 0, "src_new {conv:?} {ch}: {e}");
-        Self(p)
-    }
-
-    fn try_clone(&self) -> Self {
-        let mut e = 0;
-        // SAFETY: self.0 is a live state.
-        let p = unsafe { lsr::src_clone(self.0, &mut e) };
-        assert!(!p.is_null() && e == 0);
-        Self(p)
-    }
-
-    fn raw(&self) -> &raw::SrcStateRaw {
-        // SAFETY: SrcStateRaw mirrors `struct SRC_STATE_tag` (checked by the magic markers).
-        unsafe { &*self.0.cast::<raw::SrcStateRaw>() }
-    }
-}
-
-impl Drop for C {
-    fn drop(&mut self) {
-        // SAFETY: self.0 came from src_new/src_clone/src_callback_new and is freed once.
-        unsafe { lsr::src_delete(self.0) };
-    }
+fn c_new(conv: ConverterType, ch: usize) -> C {
+    C::new(lsr::STRICT, conv.index(), ch).unwrap_or_else(|e| panic!("src_new {conv:?} {ch}: {e}"))
 }
 
 /// Asserts the port's state equals the C's, field by field and bit for bit.
@@ -160,7 +134,7 @@ fn pick_ratio(r: &mut Rng) -> f64 {
 
 /// The next call's ratio: mostly the same, else a step around the converters' thresholds
 /// (linear and ZOH ramp above 1e-20, sinc above 1e-10), a fall onto 1/256 from near it (the
-/// sinc's history then outgrows its buffer: `HIT_BEFORE_BUFFER`), or a new one.
+/// sinc's history then outgrows its buffer: `Hit::SincBeforeBuffer`), or a new one.
 fn next_ratio(r: &mut Rng, ratio: f64) -> f64 {
     let q = match r.u64() % 8 {
         _ if ratio < 1.0 / 250.0 && r.u64().is_multiple_of(4) => 1.0 / 256.0,
@@ -244,10 +218,9 @@ fn first_difference(a: &[f32], b: &[f32]) -> Option<usize> {
 
 /// Both back to a new converter's state, where the port went on alone (a path the C can't
 /// take); the per-call counters (which reset keeps) hold the C's last call: synced.
-fn restart(rs: &mut State, c: &C) {
+fn restart(rs: &mut State, c: &mut C) {
     rs.reset();
-    // SAFETY: a live state.
-    unsafe { lsr::src_reset(c.0) };
+    c.reset();
     if let Kind::Sinc(f) = &mut rs.kind {
         // SAFETY: a sinc state's private data is SINC_FILTER.
         let q = unsafe { &*c.raw().private_data.cast::<raw::SincFilter>() };
@@ -257,13 +230,13 @@ fn restart(rs: &mut State, c: &C) {
 }
 
 /// One `process` call on both, compared. Where the port's end move starts before its buffer
-/// (`HIT_BEFORE_BUFFER`: the C reads before its heap buffer, undefined), the C is not called
+/// (`Hit::SincBeforeBuffer`: the C reads before its heap buffer, undefined), the C is not called
 /// and both restart. After the end of the stream, input is refused ([`Error::Ended`], the C
 /// not called): both flush on with empty input, and restart once no output comes.
 #[allow(clippy::too_many_arguments)]
 fn process_both(
     rs: &mut Resampler,
-    c: &C,
+    c: &mut C,
     r: &mut Rng,
     n: usize,
     m: usize,
@@ -286,40 +259,19 @@ fn process_both(
     cin.extend(x);
     let mut out = garbage(r, m * ch + tail + 3);
     let mut cout = out.clone();
-    let before = hits()[sinc::HIT_BEFORE_BUFFER];
+    let before = hits()[Hit::SincBeforeBuffer];
     let got = rs.process(&cin[ch..], &mut out[..m * ch + tail], ratio, eoi);
-    if hits()[sinc::HIT_BEFORE_BUFFER] > before {
+    if hits()[Hit::SincBeforeBuffer] > before {
         restart(&mut rs.state, c);
         return got.unwrap_or_default();
     }
-    let mut d = lsr::SrcData {
-        // SAFETY (pointer arithmetic): inside cin.
-        data_in: unsafe { cin.as_ptr().add(ch) },
-        data_out: cout.as_mut_ptr(),
-        input_frames: n as c_long,
-        output_frames: m as c_long,
-        input_frames_used: -1,
-        output_frames_gen: -1,
-        end_of_input: c_int::from(eoi),
-        src_ratio: ratio,
-    };
-    // SAFETY: `d` describes live buffers of the stated sizes (the guard frame before data_in).
-    let e = unsafe { lsr::src_process(c.0, &mut d) };
+    // (the guard frame before the input: `at` 1)
+    let (e, used, gen_) = c.process(&cin, 1, &mut cout[..m * ch], ratio, eoi);
     match got {
         Ok(p) => {
             assert_eq!(e, 0, "C failed where the port did not: {}", ctx());
-            assert_eq!(
-                p.input_frames_used as c_long,
-                d.input_frames_used,
-                "used: {}",
-                ctx()
-            );
-            assert_eq!(
-                p.output_frames_gen as c_long,
-                d.output_frames_gen,
-                "gen: {}",
-                ctx()
-            );
+            assert_eq!(p.input_frames_used as c_long, used, "used: {}", ctx());
+            assert_eq!(p.output_frames_gen as c_long, gen_, "gen: {}", ctx());
         }
         Err(x) => assert_eq!(x.code(), Some(e), "error: {}", ctx()),
     }
@@ -329,8 +281,8 @@ fn process_both(
              got {got:?} C used {} gen {} pos {}): {}",
             out[i],
             cout[i],
-            d.input_frames_used,
-            d.output_frames_gen,
+            used,
+            gen_,
             c.raw().last_position,
             ctx()
         );
@@ -346,7 +298,7 @@ fn process_both(
 fn process_run(conv: ConverterType, ch: usize, seed: u64, calls: usize) {
     let mut r = Rng::new(seed);
     let mut rs = Resampler::new(conv, ch).unwrap();
-    let mut c = C::new(conv, ch);
+    let mut c = c_new(conv, ch);
     check(&rs.state, &c, 0, &|| format!("{conv:?} {ch} ch: new"));
     let mut ratio = pick_ratio(&mut r);
     for call in 0..calls {
@@ -354,8 +306,7 @@ fn process_run(conv: ConverterType, ch: usize, seed: u64, calls: usize) {
         match r.u64() % 64 {
             0 => {
                 rs.reset();
-                // SAFETY: a live state.
-                unsafe { lsr::src_reset(c.0) };
+                c.reset();
             }
             1 => {
                 let q = if r.u64().is_multiple_of(4) {
@@ -364,17 +315,11 @@ fn process_run(conv: ConverterType, ch: usize, seed: u64, calls: usize) {
                     pick_ratio(&mut r)
                 };
                 let a = rs.set_ratio(q).err().and_then(Error::code).unwrap_or(0);
-                // SAFETY: a live state.
-                assert_eq!(
-                    a,
-                    unsafe { lsr::src_set_ratio(c.0, q) },
-                    "set_ratio: {}",
-                    ctx()
-                );
+                assert_eq!(a, c.set_ratio(q), "set_ratio: {}", ctx());
             }
             2 => {
                 rs = rs.clone();
-                c = c.try_clone();
+                c = c.try_clone().unwrap();
             }
             _ => {}
         }
@@ -386,40 +331,52 @@ fn process_run(conv: ConverterType, ch: usize, seed: u64, calls: usize) {
             ratio
         };
         let (n, m) = (frames(&mut r), frames(&mut r));
-        // a fall onto 1/256 often ends the stream (`HIT_BEFORE_BUFFER` needs both at once)
+        // a fall onto 1/256 often ends the stream (`Hit::SincBeforeBuffer` needs both at once)
         let falls = ratio == 1.0 / 256.0 && before > ratio;
         let eoi = r.u64().is_multiple_of(if falls { 2 } else { 16 });
-        let _ = process_both(&mut rs, &c, &mut r, n, m, q, eoi, &ctx);
+        let _ = process_both(&mut rs, &mut c, &mut r, n, m, q, eoi, &ctx);
     }
 }
 
-fn hits() -> [usize; 21] {
-    HITS.with(|h| std::array::from_fn(|i| h[i].get()))
+fn hits() -> Hits {
+    Hits(HITS.with(|h| std::array::from_fn(|i| h[i].get())))
 }
 
-/// The channel counts tested: each sinc path (mono, stereo, quad, hex) and the generic one.
+/// A snapshot of `HITS`, indexed by [`Hit`].
+#[derive(Clone, Copy, Debug)]
+struct Hits([usize; Hit::COUNT]);
+
+impl std::ops::Index<Hit> for Hits {
+    type Output = usize;
+    fn index(&self, h: Hit) -> &usize {
+        &self.0[h as usize]
+    }
+}
+
+/// The channel counts tested: each sinc path (mono, stereo, quad, hex, 8) and the generic one.
 const CHANNELS: [usize; 7] = [1, 2, 3, 4, 5, 6, 8];
 
 #[test]
 fn linear_and_zoh_process() {
+    let mut calls = 0;
     for conv in [ConverterType::Linear, ConverterType::ZeroOrderHold] {
         for (i, ch) in CHANNELS.into_iter().enumerate() {
             process_run(conv, ch, 100 + i as u64, 2000);
+            calls += 2000;
         }
     }
     let h = hits();
-    use interp::{HIT_FIRST_BREAK, HIT_LAST_VALUE, HIT_NO_INPUT, HIT_PAST_INPUT, HIT_RAMP};
     for (i, what) in [
-        (HIT_LAST_VALUE, "last_value"),
-        (HIT_FIRST_BREAK, "first break"),
-        (HIT_PAST_INPUT, "past input"),
-        (HIT_RAMP, "ramp"),
-        (HIT_NO_INPUT, "no input"),
+        (Hit::InterpLastValue, "last_value"),
+        (Hit::InterpFirstBreak, "first break"),
+        (Hit::InterpPastInput, "past input"),
+        (Hit::InterpRamp, "ramp"),
+        (Hit::InterpNoInput, "no input"),
     ] {
         assert!(h[i] > 0, "interp path {what} never reached: {h:?}");
     }
     eprintln!(
-        "sample-rate vs libsamplerate: linear, ZOH × {} channel counts, 28000 process calls \
+        "conform: sample-rate vs libsamplerate: linear, ZOH × {} channel counts, {calls} process calls \
          bit-exact (output, state)",
         CHANNELS.len()
     );
@@ -427,6 +384,7 @@ fn linear_and_zoh_process() {
 
 #[test]
 fn sinc_process() {
+    let mut calls = 0;
     for conv in [
         ConverterType::SincFastest,
         ConverterType::SincMediumQuality,
@@ -434,45 +392,41 @@ fn sinc_process() {
     ] {
         for (i, ch) in CHANNELS.into_iter().enumerate() {
             process_run(conv, ch, 200 + i as u64, 1000);
+            calls += 1000;
         }
     }
     let h = hits();
-    use sinc::{
-        HIT_APPEND, HIT_END, HIT_END_CLIPPED, HIT_END_MOVE, HIT_INITIAL, HIT_MOVE, HIT_RAMP,
-        HIT_STARVED, HIT_TERMINATE, HIT_UNDERFLOW,
-    };
     for (i, what) in [
-        (HIT_INITIAL, "initial"),
-        (HIT_APPEND, "append"),
-        (HIT_MOVE, "move"),
-        (HIT_END, "end"),
-        (HIT_END_MOVE, "end move"),
-        (HIT_END_CLIPPED, "end clipped"),
-        (HIT_TERMINATE, "terminate"),
-        (HIT_UNDERFLOW, "underflow"),
-        (HIT_RAMP, "ramp"),
-        (HIT_STARVED, "starved"),
+        (Hit::SincInitial, "initial"),
+        (Hit::SincAppend, "append"),
+        (Hit::SincMove, "move"),
+        (Hit::SincEnd, "end"),
+        (Hit::SincEndMove, "end move"),
+        (Hit::SincEndClipped, "end clipped"),
+        (Hit::SincTerminate, "terminate"),
+        (Hit::SincUnderflow, "underflow"),
+        (Hit::SincRamp, "ramp"),
+        (Hit::SincStarved, "starved"),
     ] {
         assert!(h[i] > 0, "sinc path {what} never reached: {h:?}");
     }
     assert!(
-        h[sinc::HIT_BEFORE_BUFFER] > 0,
+        h[Hit::SincBeforeBuffer] > 0,
         "a fall onto 1/256 before the buffer never reached: {h:?}"
     );
     // the dispatch picks the AVX2 kernel wherever the CPU has it (6 mutants hid without this)
     #[cfg(all(target_arch = "x86_64", not(portable)))]
     if std::arch::is_x86_feature_detected!("avx2") {
-        use crate::simd::{HIT_AVX2_BLOCKS, HIT_LANES_BLOCKS, HIT_POLY_BLOCKS};
         for (i, what) in [
-            (HIT_AVX2_BLOCKS, "AVX2"),
-            (HIT_POLY_BLOCKS, "polyphase"),
-            (HIT_LANES_BLOCKS, "4/6-channel lanes"),
+            (Hit::Avx2Blocks, "AVX2"),
+            (Hit::PolyBlocks, "polyphase"),
+            (Hit::LanesBlocks, "4/6-channel lanes"),
         ] {
             assert!(h[i] > 0, "the {what} kernel never ran: {h:?}");
         }
     }
     eprintln!(
-        "sample-rate vs libsamplerate: 3 sinc × {} channel counts, 21000 process calls \
+        "conform: sample-rate vs libsamplerate: 3 sinc × {} channel counts, {calls} process calls \
          bit-exact (output, state)",
         CHANNELS.len()
     );
@@ -542,12 +496,8 @@ fn callback_run(conv: ConverterType, ch: usize, seed: u64, calls: usize, fixed: 
     // SAFETY: `sp` is live until the `from_raw` below; no other reference is held across a C
     // call.
     let script = || unsafe { &mut *sp };
-    let mut e = 0;
     // SAFETY: the callback and its data outlive the state (dropped first, below).
-    let mut c = C(unsafe {
-        lsr::src_callback_new(c_callback, conv.index(), ch as c_int, &mut e, sp.cast())
-    });
-    assert!(!c.0.is_null() && e == 0);
+    let mut c = unsafe { C::callback_new(c_callback, conv.index(), ch, sp.cast()) }.unwrap();
     let mut ratio = pick_ratio(&mut r);
     for call in 0..calls {
         let ctx = || format!("callback {conv:?} {ch} ch seed {seed} call {call}");
@@ -555,23 +505,16 @@ fn callback_run(conv: ConverterType, ch: usize, seed: u64, calls: usize, fixed: 
             0 => {
                 rs.reset();
                 script().last = None;
-                // SAFETY: a live state.
-                unsafe { lsr::src_reset(c.0) };
+                c.reset();
             }
             1 => {
                 let q = fixed.unwrap_or_else(|| pick_ratio(&mut r));
                 let a = rs.set_ratio(q).err().and_then(Error::code).unwrap_or(0);
-                // SAFETY: a live state.
-                assert_eq!(
-                    a,
-                    unsafe { lsr::src_set_ratio(c.0, q) },
-                    "set_ratio: {}",
-                    ctx()
-                );
+                assert_eq!(a, c.set_ratio(q), "set_ratio: {}", ctx());
             }
             2 => {
                 rs = rs.clone();
-                c = c.try_clone();
+                c = c.try_clone().unwrap();
             }
             _ => {}
         }
@@ -585,21 +528,20 @@ fn callback_run(conv: ConverterType, ch: usize, seed: u64, calls: usize, fixed: 
         let tail = (r.u64() % ch as u64) as usize;
         let mut out = garbage(&mut r, m * ch + tail + 3);
         let mut cout = out.clone();
-        let pending = hits()[crate::HIT_READ_PENDING];
+        let pending = hits()[Hit::ReadPending];
         let got = rs.read(&mut out[..m * ch + tail], q);
         // (the read returned the frames it wrote, the error waits: not compared either)
-        if got == Err(Error::Ended) || hits()[crate::HIT_READ_PENDING] > pending {
+        if got == Err(Error::Ended) || hits()[Hit::ReadPending] > pending {
             // Data after the callback's end (a read after the end without a reset): the port
             // refuses it, the C takes it on linear/ZOH and loops forever on sinc: restart both.
             ENDED_READS.with(|e| e.set(e.get() + 1));
-            restart(&mut rs.state, &c);
+            restart(&mut rs.state, &mut c);
             (rs.saved_at, rs.saved_frames) = (0, 0);
             script().last = None;
             script().k = k.get();
             continue;
         }
-        // SAFETY: cout holds m frames; the callback's data is live.
-        let n = unsafe { lsr::src_callback_read(c.0, q, m as c_long, cout.as_mut_ptr()) };
+        let n = c.callback_read(q, &mut cout[..m * ch]);
         match got {
             Ok(g) => assert_eq!(g as c_long, n, "frames read: {}", ctx()),
             Err(x) => {
@@ -620,9 +562,11 @@ fn callback_run(conv: ConverterType, ch: usize, seed: u64, calls: usize, fixed: 
 
 #[test]
 fn callback_api() {
+    let mut reads = 0;
     for conv in ConverterType::ALL {
         for (i, ch) in CHANNELS.into_iter().enumerate() {
             callback_run(conv, ch, 300 + i as u64, 1000, None);
+            reads += 1000;
         }
     }
     assert!(
@@ -630,8 +574,9 @@ fn callback_api() {
         "the read after the end never reached"
     );
     eprintln!(
-        "sample-rate vs libsamplerate: 5 converters × {} channel counts, 35000 callback reads \
-         bit-exact (output, state, callback calls)",
+        "conform: sample-rate vs libsamplerate: {} converters × {} channel counts, {reads} callback \
+         reads bit-exact (output, state, callback calls)",
+        ConverterType::ALL.len(),
         CHANNELS.len()
     );
 }
@@ -659,10 +604,10 @@ fn read_after_the_end_is_ended() {
         // sinc flushes after the empty fill and meets the data in the same read (the error
         // then waits for the next one); linear and ZOH return at the empty fill, and meet the
         // data on the next read. Either way the stream's frames come first.
-        let pending = hits()[crate::HIT_READ_PENDING];
+        let pending = hits()[Hit::ReadPending];
         assert!(rs.read(&mut out, 1.0).unwrap() >= 99, "{conv:?}");
         assert_eq!(
-            hits()[crate::HIT_READ_PENDING] > pending,
+            hits()[Hit::ReadPending] > pending,
             conv.index() < 3,
             "{conv:?}"
         );
@@ -693,7 +638,7 @@ fn simple_api() {
         let mut cin = x.get(..ch).unwrap_or(&vec![0.0; ch]).to_vec();
         cin.extend_from_slice(&x);
         let mut d = lsr::SrcData {
-            // SAFETY (pointer arithmetic): inside cin.
+            // SAFETY: (pointer arithmetic) inside cin.
             data_in: unsafe { cin.as_ptr().add(ch) },
             data_out: cout.as_mut_ptr(),
             input_frames: n as c_long,
@@ -716,7 +661,7 @@ fn simple_api() {
         }
         assert_eq!(bits(&out), bits(&cout), "{ctx}");
     }
-    eprintln!("sample-rate vs libsamplerate: 3000 simple calls bit-exact");
+    eprintln!("conform: sample-rate vs libsamplerate: 3000 simple calls bit-exact");
 }
 
 /// Inputs with infinities, NaNs and huge values: the same NaNs and infinities out.
@@ -726,7 +671,7 @@ fn wild_input() {
         for ch in [1usize, 2, 5] {
             let mut r = Rng::new(500 + i as u64);
             let mut rs = Resampler::new(conv, ch).unwrap();
-            let c = C::new(conv, ch);
+            let mut c = c_new(conv, ch);
             let mut ratio = pick_ratio(&mut r);
             for call in 0..300 {
                 ratio = next_ratio(&mut r, ratio);
@@ -735,7 +680,7 @@ fn wild_input() {
                 let ctx = || format!("wild {conv:?} {ch} ch call {call}");
                 let eoi = r.u64().is_multiple_of(32);
                 WILD.with(|w| w.set(true));
-                let _ = process_both(&mut rs, &c, &mut r, n, m, ratio, eoi, &ctx);
+                let _ = process_both(&mut rs, &mut c, &mut r, n, m, ratio, eoi, &ctx);
                 WILD.with(|w| w.set(false));
             }
             WILD.with(|w| w.set(true));
@@ -756,12 +701,12 @@ fn constant_unit_ratio() {
         }
         let mut r = Rng::new(710 + conv.index() as u64);
         let mut rs = Resampler::new(conv, 2).unwrap();
-        let c = C::new(conv, 2);
+        let mut c = c_new(conv, 2);
         for call in 0..300 {
             let (n, m) = (frames(&mut r), frames(&mut r));
             let eoi = r.u64().is_multiple_of(64);
             let ctx = || format!("ratio 1 {conv:?} call {call}");
-            let _ = process_both(&mut rs, &c, &mut r, n, m, 1.0, eoi, &ctx);
+            let _ = process_both(&mut rs, &mut c, &mut r, n, m, 1.0, eoi, &ctx);
         }
     }
 }
@@ -875,39 +820,15 @@ fn errors_names_and_ratios() {
 #[test]
 fn c_linear_reads_before_its_input() {
     let mut rs = Resampler::new(ConverterType::Linear, 1).unwrap();
-    let c = C::new(ConverterType::Linear, 1);
+    let mut c = c_new(ConverterType::Linear, 1);
     let mut out = [0f32; 8];
     let _ = rs.process(&[0.25, 0.5], &mut out, 0.75, false).unwrap();
-    let mut d = lsr::SrcData {
-        data_in: [0.25f32, 0.5].as_ptr(),
-        data_out: [0f32; 8].as_mut_ptr(),
-        input_frames: 2,
-        output_frames: 8,
-        input_frames_used: 0,
-        output_frames_gen: 0,
-        end_of_input: 0,
-        src_ratio: 0.75,
-    };
-    // SAFETY: live buffers of the stated sizes (the temporaries live to the end of the statement).
-    assert_eq!(unsafe { lsr::src_process(c.0, &mut d) }, 0);
+    assert_eq!(c.process(&[0.25, 0.5], 0, &mut [0f32; 8], 0.75, false).0, 0);
     assert!(rs.state.c.last_position < 1.0);
     let via = |g: f32| {
-        let c2 = c.try_clone();
-        let cin = [g, 1.0];
+        let mut c2 = c.try_clone().unwrap();
         let mut o = [0f32; 4];
-        let mut d = lsr::SrcData {
-            // SAFETY: inside cin.
-            data_in: unsafe { cin.as_ptr().add(1) },
-            data_out: o.as_mut_ptr(),
-            input_frames: 1,
-            output_frames: 4,
-            input_frames_used: 0,
-            output_frames_gen: 0,
-            end_of_input: 0,
-            src_ratio: 0.75,
-        };
-        // SAFETY: as above.
-        assert_eq!(unsafe { lsr::src_process(c2.0, &mut d) }, 0);
+        assert_eq!(c2.process(&[g, 1.0], 1, &mut o, 0.75, false).0, 0);
         o[0]
     };
     let (a, b) = (via(0.5), via(-7.0));
@@ -938,9 +859,9 @@ fn end_move_before_the_buffer() {
         let before = hits();
         let mut r = Rng::new(n1 as u64 * 31 + ch as u64);
         let mut rs = Resampler::new(conv, ch).unwrap();
-        let c = C::new(conv, ch);
+        let mut c = c_new(conv, ch);
         let ctx = || format!("{conv:?} {ch}");
-        let _ = process_both(&mut rs, &c, &mut r, n1, 1, 0.003_908_125, false, &ctx);
+        let _ = process_both(&mut rs, &mut c, &mut r, n1, 1, 0.003_908_125, false, &ctx);
         let x = input(&mut r, 3000 * ch);
         let mut out = vec![0f32; 64 * ch];
         let (mut at, mut total) = (0, 0);
@@ -962,7 +883,7 @@ fn end_move_before_the_buffer() {
         assert_eq!(at, x.len(), "{}", ctx());
         assert!(total > 0, "{}", ctx());
         assert!(
-            hits()[sinc::HIT_BEFORE_BUFFER] > before[sinc::HIT_BEFORE_BUFFER],
+            hits()[Hit::SincBeforeBuffer] > before[Hit::SincBeforeBuffer],
             "{}",
             ctx()
         );
@@ -980,8 +901,8 @@ fn end_reads_the_guard() {
     let before = hits();
     let mut r = Rng::new(35);
     let mut rs = Resampler::new(conv, ch).unwrap();
-    let c = C::new(conv, ch);
-    let p = process_both(&mut rs, &c, &mut r, 100_112, 145, ratio, false, &|| {
+    let mut c = c_new(conv, ch);
+    let p = process_both(&mut rs, &mut c, &mut r, 100_112, 145, ratio, false, &|| {
         String::new()
     });
     let x = input(&mut r, (172_765 - p.input_frames_used) * ch);
@@ -996,7 +917,39 @@ fn end_reads_the_guard() {
         }
     }
     assert_eq!(total, 803);
-    assert!(hits()[sinc::HIT_END_CLIPPED] > before[sinc::HIT_END_CLIPPED]);
+    assert!(hits()[Hit::SincEndClipped] > before[Hit::SincEndClipped]);
+}
+
+/// Below a ratio of 1/192 a large last call clips the end padding: the last frames never come
+/// though all input is used, on both sides. Small calls and higher ratios give the whole signal.
+#[test]
+fn low_ratio_tail_is_cut_as_in_the_c() {
+    const FRAMES: usize = 48_000;
+    for conv in [
+        ConverterType::SincBestQuality,
+        ConverterType::SincMediumQuality,
+        ConverterType::SincFastest,
+    ] {
+        for (den, call, cut) in [(256, FRAMES, true), (256, 512, false), (192, FRAMES, false)] {
+            let ctx = || format!("{conv:?} 1/{den}, calls of {call}");
+            let ratio = 1.0 / f64::from(den);
+            let mut r = Rng::new(36);
+            let mut rs = Resampler::new(conv, 1).unwrap();
+            let mut c = c_new(conv, 1);
+            let (mut left, mut total) = (FRAMES, 0);
+            loop {
+                let n = left.min(call);
+                let p = process_both(&mut rs, &mut c, &mut r, n, 512, ratio, n == left, &ctx);
+                left -= p.input_frames_used;
+                total += p.output_frames_gen;
+                if left == 0 && p.output_frames_gen == 0 {
+                    break;
+                }
+            }
+            let whole = (FRAMES as f64 * ratio) as usize;
+            assert_eq!(total < whole, cut, "{}: {total} of {whole}", ctx());
+        }
+    }
 }
 
 #[test]
@@ -1101,11 +1054,11 @@ fn buffer_end_edges() {
                 for eoi in [false, true] {
                     let n = (b_len - 2 * half - extra) / ch;
                     let mut rs = Resampler::new(conv, ch).unwrap();
-                    let c = C::new(conv, ch);
+                    let mut c = c_new(conv, ch);
                     let ctx = || format!("edges {conv:?} {ch} ch n {n} eoi {eoi}");
-                    let _ = process_both(&mut rs, &c, &mut r, n, n + 4096, 1.0, eoi, &ctx);
+                    let _ = process_both(&mut rs, &mut c, &mut r, n, n + 4096, 1.0, eoi, &ctx);
                     for _ in 0..4 {
-                        let _ = process_both(&mut rs, &c, &mut r, 64, 4096, 1.0, eoi, &ctx);
+                        let _ = process_both(&mut rs, &mut c, &mut r, 64, 4096, 1.0, eoi, &ctx);
                     }
                 }
             }
@@ -1120,7 +1073,7 @@ fn buffer_end_edges() {
 /// the C per call.
 #[test]
 fn end_paths_per_layout() {
-    let paths = [sinc::HIT_MOVE, sinc::HIT_END_MOVE, sinc::HIT_END_CLIPPED];
+    let paths = [Hit::SincMove, Hit::SincEndMove, Hit::SincEndClipped];
     for conv in [
         ConverterType::SincFastest,
         ConverterType::SincMediumQuality,
@@ -1152,7 +1105,7 @@ fn end_paths_per_layout() {
                     continue;
                 };
                 let n = n / ch;
-                let c = C::new(conv, ch);
+                let mut c = c_new(conv, ch);
                 let before = hits();
                 let ctx = || format!("end paths {conv:?} {ch} ch n {n} ratio {ratio}");
                 // whole, or in chunks of up to a third
@@ -1164,7 +1117,7 @@ fn end_paths_per_layout() {
                 let mut left = n;
                 for _ in 0..1000 {
                     let k = left.min(chunk);
-                    let p = process_both(&mut rs, &c, &mut r, k, 4096, ratio, k == left, &ctx);
+                    let p = process_both(&mut rs, &mut c, &mut r, k, 4096, ratio, k == left, &ctx);
                     left -= p.input_frames_used;
                     if p.output_frames_gen == 0 && p.input_frames_used == 0 && left == 0 {
                         break;

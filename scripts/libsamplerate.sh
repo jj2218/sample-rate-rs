@@ -11,9 +11,6 @@ DIR=.cache/libsamplerate
 
 source scripts/fetch.sh
 fetch "$URL" "$SHA" "$DIR/libsamplerate-0.2.2.tar.xz"
-if [ ! -f "$DIR/.unpacked" ]; then
-  rm -rf "$DIR/libsamplerate-0.2.2"
-  tar xJf "$DIR/libsamplerate-0.2.2.tar.xz" -C "$DIR"
-  touch "$DIR/.unpacked"
-fi
+untar() { rm -rf "$DIR/libsamplerate-0.2.2" && tar xJf "$DIR/libsamplerate-0.2.2.tar.xz" -C "$DIR"; }
+unpack "$DIR/.unpacked" "$SHA" untar
 echo "libsamplerate: ok ($DIR/libsamplerate-0.2.2; sha256 verified)"

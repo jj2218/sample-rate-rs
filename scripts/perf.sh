@@ -13,31 +13,18 @@
 # Detail: perf report -i target/perf.data (the last run); perf annotate -i target/perf.data <sym>.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# the first codec crate present (a product export has a subset)
-# the codec crates present (crates/*/ but the -sys oracles), as test.sh and the justfile's CODECS
-codecs() { for c in crates/*/; do c=${c%/}; c=${c#crates/}; [[ $c == *-sys ]] || echo "$c"; done; }
-first_codec() { codecs | head -1; }
-if [ "${BENCH:-}" = all ]; then
-    for c in $(codecs); do for b in $(case $c in vorbis-enc|sample-rate) ;; *) echo dec ;; esac) enc; do CRATE=$c BENCH=$b bash "$0"; done; done
-    exit
-fi
+. scripts/lib.sh
+by_side "$0"
 crate=${CRATE:-$(first_codec)} side=${BENCH:-enc}
-case $side in dec | enc) ;; *) echo "perf: BENCH=dec|enc|all" >&2; exit 1 ;; esac
-# Debian's `perf` wrapper refuses a host kernel it has no package for; perf_<ver> works then.
-perf=
-for p in perf $(compgen -c perf_ | sort -uV); do
-    "$p" stat -e task-clock true >/dev/null 2>&1 && { perf=$p; break; }
-done
+perf=$(find_perf)
 [ -n "$perf" ] || { echo "perf: no working perf (container: --cap-add=PERFMON, linux-perf; host: perf_event_paranoid <= 2)" >&2; exit 1; }
-ev=cycles:u; [ -d /sys/bus/event_source/devices/cpu_core ] && ev=cpu_core/cycles/u; ev=${PERF_EV:-$ev}  # hybrid: P-core PMU
-for build in ${PERF_BUILDS:-avx2 portable}; do
+ev=$(perf_events cycles)
+for build in avx2 portable; do
     flags=${RUSTFLAGS:-} dir=$PWD/target
     [ $build = portable ] && flags="$flags --cfg portable" dir=$PWD/target/portable  # as just test/bench
-    exe=$(RUSTFLAGS=$flags CARGO_TARGET_DIR=$dir cargo bench -p "$crate" --bench codec --no-run 2>&1 |
-        sed -n 's/.*Executable .*(\(.*\)).*/\1/p' | tail -1)
-    case $exe in /*) ;; *) exe=$PWD/$exe ;; esac
+    exe=$(RUSTFLAGS=$flags CARGO_TARGET_DIR=$dir bench_exe "$crate")
     [ -x "$exe" ] || { echo "perf: could not build the $build benchmark" >&2; exit 1; }
-    BENCH=$side BENCH_REPS=${PERF_REPS:-3} taskset -c "${BENCH_CPU:-2}" \
+    BENCH=$side BENCH_REPS=${PERF_REPS:-3} taskset -c "$CPU" \
         "$perf" record -q -e "$ev" -F 4999 -o target/perf.data "$exe" >/dev/null 2>&1
     "$perf" script -i target/perf.data -F ip,sym,symoff,dso 2>/dev/null |
         python3 -I -c '

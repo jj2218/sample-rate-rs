@@ -2,7 +2,8 @@
 //! on): invalid arguments are their error and leave the converter as it was; NaN, ±inf, huge
 //! and subnormal samples never panic (finite input in range gives finite output); errors
 //! display the C's texts or their detail; `Debug` stays short. The port's own API: partial
-//! frames, input after the end, `convert` and `output_frames_max`, the small accessors.
+//! frames, input after the end, `convert` and `output_frames_max`, the small accessors, `reset`
+//! (a new converter), a panicking callback (the converter stays usable), the features.
 
 use sample_rate::{
     CallbackResampler, ConverterType, Error, Processed, Resampler, convert, convert_into,
@@ -289,6 +290,17 @@ fn errors_display() {
 /// `Debug` shows the settings, never the buffers (best sinc's at 128 channels: 56 MB).
 #[test]
 fn debug_is_short() {
+    let rs = Resampler::new(ConverterType::Linear, 3).unwrap();
+    assert_eq!(
+        format!("{rs:?}"),
+        "Resampler { converter: Linear, channels: 3, .. }"
+    );
+    let cb =
+        CallbackResampler::new(|_: &mut Vec<f32>| {}, ConverterType::ZeroOrderHold, 5).unwrap();
+    assert_eq!(
+        format!("{cb:?}"),
+        "CallbackResampler { converter: ZeroOrderHold, channels: 5, .. }"
+    );
     for conv in converters() {
         let r = Resampler::new(conv, 128).unwrap();
         assert!(format!("{r:?}").len() < 80, "{r:?}");
@@ -499,6 +511,12 @@ fn accessors() {
         assert_eq!(ConverterType::try_from(i), Err(Error::UnknownConverter(i)));
     }
     for conv in converters() {
+        for ch in [1, 2, 7] {
+            let rs = Resampler::new(conv, ch).unwrap();
+            assert_eq!((rs.channels(), rs.converter()), (ch, conv));
+            let cb = CallbackResampler::new(|_: &mut Vec<f32>| {}, conv, ch).unwrap();
+            assert_eq!((cb.channels(), cb.converter()), (ch, conv));
+        }
         let mut r = Resampler::new(conv, 1).unwrap();
         assert_eq!(r.ratio(), None);
         let _ = r.process(&[0.5; 100], &mut [0.0; 400], 3.0, false).unwrap();
@@ -554,4 +572,163 @@ fn callback_stream_length() {
             "{conv:?} {q}"
         );
     }
+}
+
+type Fills = std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Vec<f32>>>>;
+
+/// A callback that hands out `q`'s fills in turn, then empty fills (the end).
+fn feeder(q: &Fills) -> impl FnMut(&mut Vec<f32>) + use<> {
+    let q = q.clone();
+    move |v: &mut Vec<f32>| v.extend(q.borrow_mut().pop_front().unwrap_or_default())
+}
+
+/// Reads of 128 stereo frames at ratio 1 until the end: each result and every sample.
+fn drain<F: FnMut(&mut Vec<f32>)>(
+    cb: &mut CallbackResampler<F>,
+) -> (Vec<Result<usize, Error>>, Vec<f32>) {
+    let (mut res, mut all) = (Vec::new(), Vec::new());
+    let mut out = [0f32; 2 * 128];
+    for _ in 0..100 {
+        let r = cb.read(&mut out, 1.0);
+        res.push(r);
+        match r {
+            Ok(0) => break,
+            Ok(n) => all.extend_from_slice(&out[..2 * n]),
+            Err(_) => {}
+        }
+    }
+    (res, all)
+}
+
+/// `y` through `process` in calls of 250 frames in, 128 out, at ratio 1, then flushed.
+fn drain_process(r: &mut Resampler, y: &[f32]) -> Vec<f32> {
+    let (mut all, mut at) = (Vec::new(), 0);
+    let mut out = [0f32; 2 * 128];
+    for _ in 0..1000 {
+        let end = (at + 2 * 250).min(y.len());
+        let p = r
+            .process(&y[at..end], &mut out, 1.0, end == y.len())
+            .unwrap();
+        at += 2 * p.input_frames_used;
+        all.extend_from_slice(&out[..2 * p.output_frames_gen]);
+        if at == y.len() && p.output_frames_gen == 0 {
+            break;
+        }
+    }
+    all
+}
+
+/// A reset converter is a new one: stream X left in each state a reset must clear (stopped
+/// with input saved, ended, a fill's error pending; at another ratio), reset, then stream Y
+/// gives what a new converter gives on Y, results and samples. Each field `reset` clears,
+/// dropped by hand, fails it (cargo-mutants makes no field-drop mutants) but two no read
+/// observes: `saved_at` (read only with `saved_frames` > 0) and `c.error` (the C's field, for
+/// `vs_c`'s state comparison).
+#[test]
+fn reset_equals_fresh() {
+    let x = signal(2 * 600, 0.7, -0.9);
+    let y = signal(2 * 900, 0.5, 0.9);
+    let y_fills = || -> Vec<Vec<f32>> { y.chunks(2 * 250).map(<[f32]>::to_vec).collect() };
+    for conv in converters() {
+        let q = Fills::default();
+        q.borrow_mut().extend(y_fills());
+        let fresh = drain(&mut CallbackResampler::new(feeder(&q), conv, 2).unwrap());
+        // X: read once and stop (input saved); read to the end; a fill's error pending
+        let xs: [(&str, Vec<Vec<f32>>, usize); 3] = [
+            ("saved", vec![x.clone()], 64),
+            ("ended", vec![x.clone()], 2000),
+            ("pending", vec![x[..2 * 300].to_vec(), vec![0.5; 3]], 2000),
+        ];
+        for (name, fills, frames) in xs {
+            let q = Fills::default();
+            let mut cb = CallbackResampler::new(feeder(&q), conv, 2).unwrap();
+            q.borrow_mut().extend(fills);
+            let mut out = vec![0f32; 2 * frames];
+            let reads = if name == "ended" { 100 } else { 1 };
+            for _ in 0..reads {
+                if cb.read(&mut out, 0.7) == Ok(0) {
+                    break;
+                }
+            }
+            cb.reset();
+            q.borrow_mut().clear();
+            q.borrow_mut().extend(y_fills());
+            assert!(drain(&mut cb) == fresh, "{conv:?} callback, X {name}");
+        }
+        let fresh = drain_process(&mut Resampler::new(conv, 2).unwrap(), &y);
+        for end in [false, true] {
+            let mut r = Resampler::new(conv, 2).unwrap();
+            let mut out = vec![0f32; 2 * 2000];
+            assert!(r.process(&x, &mut out, 0.7, end).is_ok());
+            r.reset();
+            assert!(
+                drain_process(&mut r, &y) == fresh,
+                "{conv:?} process, X end {end}"
+            );
+        }
+    }
+}
+
+/// A callback that panics mid-read leaves nothing pending: later reads work (they used to
+/// index the emptied buffer at the stale offset, on linear and ZOH). Each fill covers the
+/// first read with every converter's filter reach, so only the guarded read panics.
+#[test]
+fn callback_panic_leaves_it_usable() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for conv in ConverterType::ALL {
+        let mut k = 0;
+        let cb = move |v: &mut Vec<f32>| {
+            k += 1;
+            assert!(k != 2, "callback panic");
+            v.extend((0..20_000).map(|i| (i as f32 * 0.1).sin()));
+        };
+        let Ok(mut rs) = CallbackResampler::new(cb, conv, 1) else {
+            continue; // a sinc converter compiled out
+        };
+        let mut out = vec![0f32; 15_000];
+        assert_eq!(rs.read(&mut out[..50], 0.5), Ok(50), "{conv:?}");
+        let r = catch_unwind(AssertUnwindSafe(|| rs.read(&mut out, 0.5)));
+        assert!(r.is_err(), "{conv:?}");
+        for _ in 0..3 {
+            assert!(rs.read(&mut out, 0.5).is_ok(), "{conv:?}");
+        }
+    }
+}
+
+/// A sinc converter whose feature is off is refused, as the C built without it.
+#[test]
+fn features_select_the_converters() {
+    let on = [
+        cfg!(feature = "sinc-best"),
+        cfg!(feature = "sinc-medium"),
+        cfg!(feature = "sinc-fastest"),
+        true,
+        true,
+    ];
+    for (conv, on) in ConverterType::ALL.into_iter().zip(on) {
+        let r = Resampler::new(conv, 1).map(|_| ());
+        assert_eq!(
+            r,
+            if on {
+                Ok(())
+            } else {
+                Err(Error::ConverterNotCompiled(conv))
+            },
+            "{conv:?}"
+        );
+    }
+}
+
+/// The public types move and share across threads and need no pinning: losing an auto trait
+/// (a `Rc` or raw pointer inside) would break users, so it fails here first.
+#[test]
+fn public_types_are_send_sync_unpin() {
+    fn ok<T: Send + Sync + Unpin>() {}
+    ok::<sample_rate::Resampler>();
+    ok::<sample_rate::CallbackResampler<fn(&mut Vec<f32>)>>();
+    ok::<(
+        sample_rate::Error,
+        sample_rate::ConverterType,
+        sample_rate::Processed,
+    )>();
 }

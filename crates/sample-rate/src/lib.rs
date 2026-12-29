@@ -28,8 +28,6 @@
 //! after the end of a stream is an error ([`Error::Ended`]) until a reset; errors carry their
 //! detail; NaN ratios are refused.
 
-#![warn(clippy::missing_errors_doc)]
-
 // x87 floats (32-bit x86 without SSE2) round every operation to 80 bits first: the output is
 // then not libsamplerate's.
 #[cfg(all(target_arch = "x86", not(target_feature = "sse2")))]
@@ -59,35 +57,87 @@ struct ReadmeDoctests;
 
 use std::fmt;
 
+/// The special cases the tests (and the fuzz targets: cargo-fuzz sets `cfg(fuzzing)`) count
+/// reaching (`hit`), so a test can assert its inputs reach each one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Hit {
+    /// interp: the linear previous frame from `last_value` (the C reads before its input).
+    InterpLastValue,
+    /// interp: the first loop out of input.
+    InterpFirstBreak,
+    /// interp: the input index past the input.
+    InterpPastInput,
+    /// interp: a ratio ramp.
+    InterpRamp,
+    /// interp: no input.
+    InterpNoInput,
+    /// sinc `prepare_data`: the initial fill.
+    SincInitial,
+    /// sinc `prepare_data`: append.
+    SincAppend,
+    /// sinc `prepare_data`: move back.
+    SincMove,
+    /// sinc `prepare_data`: end of input.
+    SincEnd,
+    /// sinc `prepare_data`: end of input moved down.
+    SincEndMove,
+    /// sinc `prepare_data`: end padding clipped.
+    SincEndClipped,
+    /// sinc: the termination test.
+    SincTerminate,
+    /// sinc: the filter's left half clipped at the buffer start.
+    SincUnderflow,
+    /// sinc: a ratio ramp.
+    SincRamp,
+    /// sinc: too little input to go on.
+    SincStarved,
+    /// sinc: an end move's history started before the buffer (B1: zero-filled here, where the
+    /// C reads before its heap buffer).
+    SincBeforeBuffer,
+    /// [`CallbackResampler::read`] met a fill it can't use after writing frames (the error
+    /// waits for the next read).
+    ReadPending,
+    /// simd: the AVX2 kernel did blocks (the dispatch picked it).
+    #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
+    Avx2Blocks,
+    /// simd: the polyphase kernel did blocks.
+    #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
+    PolyBlocks,
+    /// simd: the 4/6-channel lanes did blocks (either kernel).
+    #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
+    LanesBlocks,
+    /// Not a case: the number of them (new cases go above).
+    #[cfg(any(test, fuzzing))]
+    Count,
+}
+
+impl Hit {
+    /// The number of special cases.
+    #[cfg(any(test, fuzzing))]
+    const COUNT: usize = Hit::Count as usize;
+}
+
 #[cfg(any(test, fuzzing))]
 thread_local! {
-    /// How often the tests (and the fuzz targets: cargo-fuzz sets `cfg(fuzzing)`) reached each
-    /// special case (`hit` callers name theirs). Per thread: tests running in parallel don't
-    /// count for each other.
-    pub(crate) static HITS: [std::cell::Cell<usize>; 21] = Default::default();
+    /// How often each [`Hit`] was reached. Per thread: tests running in parallel don't count
+    /// for each other.
+    pub(crate) static HITS: [std::cell::Cell<usize>; Hit::COUNT] = Default::default();
 }
 
-/// Counts special case `_i` in tests (see `HITS`).
+/// Counts special case `_h` in tests (see `HITS`).
 #[inline]
-fn hit(_i: usize) {
+fn hit(_h: Hit) {
     #[cfg(any(test, fuzzing))]
-    HITS.with(|h| h[_i].set(h[_i].get() + 1));
+    HITS.with(|h| h[_h as usize].set(h[_h as usize].get() + 1));
 }
 
-/// Fuzz builds only (`cfg(fuzzing)`): how often a sinc end move's history started before the
-/// buffer (B1: zero-filled here, where the C reads before its heap buffer), so the differential
-/// fuzz target skips the C there.
+/// Fuzz builds only (`cfg(fuzzing)`): how often `Hit::SincBeforeBuffer` was reached, so the
+/// differential fuzz target skips the C there.
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub fn fuzz_before_buffer() -> usize {
-    HITS.with(|h| h[sinc::HIT_BEFORE_BUFFER].get())
+    HITS.with(|h| h[Hit::SincBeforeBuffer as usize].get())
 }
-
-/// [`hit`] numbers: [`convert`]'s output grew past `output_frames_max` (never: fuzz targets
-/// assert so), [`CallbackResampler::read`] met a fill it can't use after writing frames (the
-/// error waits for the next read).
-const HIT_CONVERT_GREW: usize = 18;
-const HIT_READ_PENDING: usize = 15;
 
 /// `SRC_MAX_RATIO`.
 const SRC_MAX_RATIO: f64 = 256.0;
@@ -354,6 +404,21 @@ fn lrint(x: f64) -> i64 {
     rint(x) as i64
 }
 
+/// The C's position split: `x`'s whole part (`lrint(x - fmod_one(x))`) and its fraction.
+#[inline(always)]
+fn split_index(x: f64) -> (i64, f64) {
+    let rem = fmod_one(x);
+    (lrint(x - rem), rem)
+}
+
+/// The C's ratio ramp: the ratio after `out_gen` of `out_count` output samples, moving from
+/// `last` to `ratio` over the call, if they differ by more than `min_diff`.
+#[inline(always)]
+fn ramp(last: f64, ratio: f64, out_gen: i64, out_count: i64, min_diff: f64) -> Option<f64> {
+    (out_count > 0 && (last - ratio).abs() > min_diff)
+        .then_some(last + out_gen as f64 * (ratio - last) / out_count as f64)
+}
+
 /// `fmod_one`: `x` minus its nearest integer, moved into [0, 1]. On the converters' serial
 /// chain (the position per output frame): rounded in f64 (no integer round trip) below 2^51,
 /// the sign fixed by a select (the branch is data-dependent).
@@ -490,7 +555,7 @@ impl State {
         match &mut self.kind {
             Kind::Linear(p) => interp::process(&mut self.c, p, data, true),
             Kind::Zoh(p) => interp::process(&mut self.c, p, data, false),
-            Kind::Sinc(f) => sinc::sinc_vari_process(&mut self.c, f, data),
+            Kind::Sinc(f) => simd::sinc_vari_process(&mut self.c, f, data),
         }?;
         if data.end_of_input && data.input_frames_used == data.input_frames {
             self.c.ended = true;
@@ -546,6 +611,10 @@ impl Resampler {
     /// ZOH keep none); call again with the input not yet used, then with empty input until no
     /// output comes. Once a call with `end_of_input` has used all its input the stream has
     /// ended: [`reset`](Self::reset) before the next one.
+    ///
+    /// Below a ratio of 1/192 a sinc converter, as the C's, can leave out the last output frames
+    /// (up to 44 measured) when the input ends in a large call, though it reports all input used;
+    /// calls of at most 512 input frames lose nothing.
     ///
     /// # Errors
     ///
@@ -618,10 +687,11 @@ impl Resampler {
     }
 }
 
-/// Converts all of `input` into `output` in one call (`src_simple`): a new converter, `end_of_input` set.
-/// The output holds at most `output.len() / channels` frames: when they are all written
-/// (`output_frames_gen` fills it), the rest of the stream is cut off. [`convert`] sizes the
-/// output itself; [`output_frames_max`] gives a size that holds every frame.
+/// Converts all of `input` into `output` in one call (`src_simple`): a new converter,
+/// `end_of_input` set. The output holds at most `output.len() / channels` frames: when they are all
+/// written (`output_frames_gen` fills it), the rest of the stream is cut off. [`convert`] sizes the
+/// output itself; [`output_frames_max`] gives a size that holds every frame. Below a ratio of
+/// 1/192 a sinc converter can leave out the end: see [`Resampler::process`].
 ///
 /// # Errors
 ///
@@ -648,7 +718,9 @@ pub fn output_frames_max(input_frames: usize, ratio: f64) -> usize {
 }
 
 /// Converts the whole interleaved `input`, `channels` channels at `from_rate`, to `to_rate`
-/// with `converter` (the argument order of [`convert_into`] and [`Resampler::new`]): [`Resampler::process`] until the stream's end is flushed.
+/// with `converter` (the argument order of [`convert_into`] and [`Resampler::new`]):
+/// [`Resampler::process`] until the stream's end is flushed, the input passed at once (below a
+/// ratio of 1/192 a sinc converter can then leave out the end: see there).
 ///
 /// ```
 /// # use sample_rate::{convert, ConverterType};
@@ -662,6 +734,7 @@ pub fn output_frames_max(input_frames: usize, ratio: f64) -> usize {
 ///
 /// As [`Resampler::new`] and [`Resampler::process`]: [`Error::BadSrcRatio`] when
 /// `to_rate / from_rate` is outside [1/256, 256] (a rate of 0 included).
+#[allow(clippy::missing_panics_doc)] // its `panic!` is in test and fuzz builds only
 pub fn convert(
     input: &[f32],
     from_rate: u32,
@@ -688,7 +761,9 @@ pub fn convert(
         if made * channels == out.len() {
             // unreachable (`output_frames_max` holds the stream: tested, fuzzed): grow rather
             // than cut it off
-            hit(HIT_CONVERT_GREW);
+            if cfg!(any(test, fuzzing)) {
+                panic!("convert: the output outgrew output_frames_max");
+            }
             out.resize(out.len() + 1024 * channels, 0.0);
         }
         let p = rs.process(
@@ -759,9 +834,10 @@ impl<F: FnMut(&mut Vec<f32>)> CallbackResampler<F> {
     /// before reading a new stream: as the C, a read after the end calls the callback, which
     /// must leave its `Vec` empty until then. The end is always an empty fill: as the C's, the
     /// stream's length can then differ by a frame from [`convert_into`]'s (ZOH one shorter at
-    /// 0.9, linear one longer at 1.5). The callback returns no error: one met by the source (a decoder's, a
-    /// file's) is kept in the closure's state and read through [`callback_mut`](Self::callback_mut)
-    /// or [`into_callback`](Self::into_callback) after the read that ends the stream.
+    /// 0.9, linear one longer at 1.5). The callback returns no error: one met by the source (a
+    /// decoder's, a file's) is kept in the closure's state and read through
+    /// [`callback_mut`](Self::callback_mut) or [`into_callback`](Self::into_callback) after the
+    /// read that ends the stream.
     ///
     /// # Errors
     ///
@@ -770,6 +846,7 @@ impl<F: FnMut(&mut Vec<f32>)> CallbackResampler<F> {
     /// data after the end of the stream (the C's sinc read never returns there). On those two
     /// the fill is dropped; a read that had written frames by then returns them, and the next
     /// read returns the error.
+    #[allow(clippy::missing_panics_doc)] // its `panic!` is in test and fuzz builds only
     pub fn read(&mut self, output: &mut [f32], ratio: f64) -> Result<usize, Error> {
         let ch = self.state.c.channels as usize;
         let frames = (output.len() / ch) as i64;
@@ -849,7 +926,7 @@ impl<F: FnMut(&mut Vec<f32>)> CallbackResampler<F> {
                 self.state.c.error = code;
             }
             if output_frames_gen > 0 {
-                hit(HIT_READ_PENDING);
+                hit(Hit::ReadPending);
                 self.pending = Some(e);
                 return Ok(output_frames_gen as usize);
             }
@@ -996,82 +1073,6 @@ fn same_len(input: usize, output: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A callback that panics mid-read leaves nothing pending: later reads work (they used to
-    /// index the emptied buffer at the stale offset, on linear and ZOH). Each fill covers the
-    /// first read with every converter's filter reach, so only the guarded read panics.
-    #[test]
-    fn callback_panic_leaves_it_usable() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        for conv in ConverterType::ALL {
-            let mut k = 0;
-            let cb = move |v: &mut Vec<f32>| {
-                k += 1;
-                assert!(k != 2, "callback panic");
-                v.extend((0..20_000).map(|i| (i as f32 * 0.1).sin()));
-            };
-            let Ok(mut rs) = CallbackResampler::new(cb, conv, 1) else {
-                continue; // a sinc converter compiled out
-            };
-            let mut out = vec![0f32; 15_000];
-            assert_eq!(rs.read(&mut out[..50], 0.5), Ok(50), "{conv:?}");
-            let r = catch_unwind(AssertUnwindSafe(|| rs.read(&mut out, 0.5)));
-            assert!(r.is_err(), "{conv:?}");
-            for _ in 0..3 {
-                assert!(rs.read(&mut out, 0.5).is_ok(), "{conv:?}");
-            }
-        }
-    }
-
-    /// `Debug` shows the settings, never the buffers; the accessors return them.
-    #[test]
-    fn debug_and_accessors() {
-        let rs = Resampler::new(ConverterType::Linear, 3).unwrap();
-        assert_eq!(
-            format!("{rs:?}"),
-            "Resampler { converter: Linear, channels: 3, .. }"
-        );
-        let cb =
-            CallbackResampler::new(|_: &mut Vec<f32>| {}, ConverterType::ZeroOrderHold, 5).unwrap();
-        assert_eq!(
-            format!("{cb:?}"),
-            "CallbackResampler { converter: ZeroOrderHold, channels: 5, .. }"
-        );
-        for conv in ConverterType::ALL {
-            for ch in [1, 2, 7] {
-                let Ok(rs) = Resampler::new(conv, ch) else {
-                    continue;
-                };
-                assert_eq!((rs.channels(), rs.converter()), (ch, conv));
-                let cb = CallbackResampler::new(|_: &mut Vec<f32>| {}, conv, ch).unwrap();
-                assert_eq!((cb.channels(), cb.converter()), (ch, conv));
-            }
-        }
-    }
-
-    /// A sinc converter whose feature is off is refused, as the C built without it.
-    #[test]
-    fn features_select_the_converters() {
-        let on = [
-            cfg!(feature = "sinc-best"),
-            cfg!(feature = "sinc-medium"),
-            cfg!(feature = "sinc-fastest"),
-            true,
-            true,
-        ];
-        for (conv, on) in ConverterType::ALL.into_iter().zip(on) {
-            let r = Resampler::new(conv, 1).map(|_| ());
-            assert_eq!(
-                r,
-                if on {
-                    Ok(())
-                } else {
-                    Err(Error::ConverterNotCompiled(conv))
-                },
-                "{conv:?}"
-            );
-        }
-    }
 
     /// The inline `rint`, `lrint` and `fmod_one` against `round_ties_even`: ties both ways,
     /// signs, the 2^51 and 2^52 boundaries, non-finite values and a dense sweep of fractions.

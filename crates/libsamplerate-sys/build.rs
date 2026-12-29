@@ -9,31 +9,13 @@
 //! globals are its public API renamed `<prefix>_src_*` (`objcopy`): `deb`, Debian's flags (`-O2
 //! -g -fstack-protector-strong -Wformat -D_FORTIFY_SOURCE=2`, what distro users link), and `v3`,
 //! `-O3 -march=x86-64-v3` (the fastest C; contracted, so not exact).
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-/// The gitignored `.cache/` of this checkout, or of the main checkout when building in a
-/// `git worktree`.
-fn cache_dir() -> PathBuf {
-    let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if ws.join(".cache/libsamplerate").exists() {
-        return ws.join(".cache");
-    }
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(&ws)
-        .output()
-        .ok()
-        .filter(|o| o.status.success());
-    match out {
-        Some(o) => PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())
-            .parent()
-            .map_or_else(|| ws.join(".cache"), |main| main.join(".cache")),
-        None => ws.join(".cache"),
-    }
+#[allow(dead_code)] // each build uses a part
+mod sys_build {
+    include!("../../scripts/sys_build.rs");
 }
-
-include!("../../scripts/strict_c.rs");
+use sys_build::*;
 
 /// The public API (`include/samplerate.h`), the globals each speed copy keeps (prefixed).
 const API: &[&str] = &[
@@ -81,12 +63,14 @@ fn build(root: &Path) -> cc::Build {
 }
 
 fn main() {
-    let root = cache_dir().join("libsamplerate/libsamplerate-0.2.2");
+    let root = cache_dir("libsamplerate").join("libsamplerate/libsamplerate-0.2.2");
     assert!(
         root.join("src/src_sinc.c").exists(),
         "libsamplerate not found at {}: run `just libsamplerate`",
         root.display()
     );
+    // (on every target: `speed_copy` runs on x86-64 only)
+    println!("cargo::rustc-check-cfg=cfg(lsr_deb, lsr_v3)");
     let x86 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
     let mut b = build(&root);
     b.file("src/shim.c")
@@ -105,61 +89,23 @@ fn main() {
             .flag("-fstack-protector-strong")
             .flag("-Wformat")
             .define("_FORTIFY_SOURCE", "2");
-        speed_copy(&deb, "deb");
+        speed_copy_of(&deb, "deb");
         let mut v3 = build(&root);
         v3.opt_level(3).flag("-march=x86-64-v3");
-        speed_copy(&v3, "v3");
+        speed_copy_of(&v3, "v3");
     }
-    println!("cargo::rustc-check-cfg=cfg(lsr_deb)");
-    println!("cargo::rustc-check-cfg=cfg(lsr_v3)");
-    println!("cargo:rerun-if-env-changed=OBJCOPY");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed={}", root.display());
 }
 
-/// `libsamplerate<prefix>.a`: the copy linked into one relocatable object whose only globals are
-/// `<prefix>_src_*`, and `cfg(lsr_<prefix>)`. Benchmark-only: without GCC and binutils it is
-/// skipped with a warning, and the oracle still builds.
-fn speed_copy(b: &cc::Build, prefix: &str) {
-    warn_user_cflags(prefix);
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let cc = b.get_compiler();
-    if !cc.is_like_gnu() {
-        println!("cargo:warning={prefix} copy skipped: its relocatable link needs GCC");
-        return;
-    }
-    let objs = b.compile_intermediates();
-    let merged = out.join(format!("samplerate{prefix}.o"));
-    let ok = |c: &mut Command| c.status().is_ok_and(|s| s.success());
-    let mut link = Command::new(cc.path());
-    link.args(["-r", "-nostdlib", "-o"])
-        .arg(&merged)
-        .args(&objs);
-    let objcopy = std::env::var("OBJCOPY").unwrap_or_else(|_| "objcopy".into());
-    let mut rename = Command::new(&objcopy);
-    let mut keep = Command::new(&objcopy);
-    for f in API {
-        rename.arg(format!("--redefine-sym={f}={prefix}_{f}"));
-        keep.arg(format!("--keep-global-symbol={prefix}_{f}"));
-    }
-    rename.arg(&merged);
-    keep.arg(&merged);
-    let lib = out.join(format!("libsamplerate{prefix}.a"));
-    let _ = std::fs::remove_file(&lib);
-    let mut ar = b.get_archiver();
-    ar.arg("crs").arg(&lib).arg(&merged);
-    for (step, c) in [
-        ("relocatable link", &mut link),
-        ("objcopy rename", &mut rename),
-        ("objcopy keep", &mut keep),
-        ("ar", &mut ar),
-    ] {
-        if !ok(c) {
-            println!("cargo:warning={prefix} copy skipped: {step} failed");
-            return;
-        }
-    }
-    println!("cargo:rustc-link-lib=static=samplerate{prefix}");
-    println!("cargo:rustc-cfg=lsr_{prefix}");
+/// `libsamplerate<prefix>.a` (benchmark-only): only the public API global, renamed
+/// `<prefix>_src_*`; `cfg(lsr_<prefix>)`.
+fn speed_copy_of(b: &cc::Build, prefix: &str) {
+    let syms: Vec<(String, String)> = API
+        .iter()
+        .map(|f| (f.to_string(), format!("{prefix}_{f}")))
+        .collect();
+    let (lib, cfg) = (format!("samplerate{prefix}"), format!("lsr_{prefix}"));
+    speed_copy(b, prefix, &lib, &cfg, &["-nostdlib"], &syms);
 }

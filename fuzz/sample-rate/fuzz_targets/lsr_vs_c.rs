@@ -40,13 +40,6 @@ fn same(a: &[f32], b: &[f32]) -> bool {
             .all(|(x, y)| (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits())
 }
 
-struct C(*mut c::SrcState);
-impl Drop for C {
-    fn drop(&mut self) {
-        unsafe { c::src_delete(self.0) };
-    }
-}
-
 /// The callback stream both sides read: chunk k (ragged tail included); once a side has seen
 /// the end (a chunk of no whole frame) it gets nothing until its reset (the API's contract:
 /// the C never returns from a sinc read after the end while input is supplied).
@@ -122,9 +115,7 @@ fn budget(conv: ConverterType) -> usize {
 
 fn process(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
     let mut r = Resampler::new(conv, ch).unwrap();
-    let mut e = 0;
-    let mut cs = C(unsafe { c::src_new(conv.index(), ch as i32, &mut e) });
-    assert!(!cs.0.is_null() && e == 0);
+    let mut cs = c::State::new(c::STRICT, conv.index(), ch).unwrap();
     let mut pos = 0usize;
     // The frame the linear converter's `last_value` holds (None: just reset, the input's first).
     let mut last: Option<Vec<f32>> = None;
@@ -138,19 +129,17 @@ fn process(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
         match op % 16 {
             0 => {
                 r.reset();
-                unsafe { c::src_reset(cs.0) };
+                cs.reset();
                 last = None;
             }
             1 => {
                 let q = ratio(b, false);
                 let x = r.set_ratio(q).err().and_then(Error::code).unwrap_or(0);
-                assert_eq!(x, unsafe { c::src_set_ratio(cs.0, q) }, "set_ratio {q}");
+                assert_eq!(x, cs.set_ratio(q), "set_ratio {q}");
             }
             2 => {
                 r = r.clone();
-                let n = unsafe { c::src_clone(cs.0, &mut e) };
-                assert!(!n.is_null() && e == 0);
-                cs = C(n);
+                cs = cs.try_clone().unwrap();
             }
             _ => {}
         }
@@ -193,7 +182,7 @@ fn process(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
         }
         if fuzz_before_buffer() > before {
             r.reset();
-            unsafe { c::src_reset(cs.0) };
+            cs.reset();
             last = None;
             continue;
         }
@@ -201,17 +190,8 @@ fn process(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
             .clone()
             .unwrap_or_else(|| input.get(..ch).map_or(vec![0.0; ch], <[f32]>::to_vec));
         cin.extend_from_slice(&input);
-        let mut d = c::SrcData {
-            data_in: unsafe { cin.as_ptr().add(ch) },
-            data_out: co.as_mut_ptr(),
-            input_frames: nin as c_long,
-            output_frames: nout as c_long,
-            input_frames_used: 0,
-            output_frames_gen: 0,
-            end_of_input: eoi as i32,
-            src_ratio: q,
-        };
-        let ce = unsafe { c::src_process(cs.0, &mut d) };
+        // (the guard frame before the input: `at` 1)
+        let (ce, used, gen_) = cs.process(&cin, 1, &mut co[..nout * ch], q, eoi);
         let ctx =
             format!("{conv:?} ch {ch} call {calls}: nin {nin} nout {nout} ratio {q} eoi {eoi}");
         match got {
@@ -219,7 +199,7 @@ fn process(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
                 assert_eq!(ce, 0, "C error {ce}, Rust ok: {ctx}");
                 assert_eq!(
                     (p.input_frames_used as c_long, p.output_frames_gen as c_long),
-                    (d.input_frames_used, d.output_frames_gen),
+                    (used, gen_),
                     "{ctx}"
                 );
                 pos += p.input_frames_used * ch;
@@ -276,10 +256,8 @@ fn callback(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
         last: None,
     }));
     let script = || unsafe { &mut *sp };
-    let mut e = 0;
-    let mut cs =
-        C(unsafe { c::src_callback_new(c_cb, conv.index(), ch as i32, &mut e, sp.cast()) });
-    assert!(!cs.0.is_null() && e == 0);
+    // the callback and its data outlive the state (dropped first, below)
+    let mut cs = unsafe { c::State::callback_new(c_cb, conv.index(), ch, sp.cast()) }.unwrap();
     let mut calls = 0;
     let budget = budget(conv);
     let mut work = 0usize;
@@ -289,7 +267,7 @@ fn callback(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
         match op % 16 {
             0 => {
                 r.reset();
-                unsafe { c::src_reset(cs.0) };
+                cs.reset();
                 script().last = None;
                 // both sides start the stream over at their own position, ended cleared
                 rside.borrow_mut().ended = false;
@@ -298,13 +276,11 @@ fn callback(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
             1 => {
                 let q = ratio(b, false);
                 let x = r.set_ratio(q).err().and_then(Error::code).unwrap_or(0);
-                assert_eq!(x, unsafe { c::src_set_ratio(cs.0, q) }, "set_ratio {q}");
+                assert_eq!(x, cs.set_ratio(q), "set_ratio {q}");
             }
             2 => {
                 r = r.clone();
-                let n = unsafe { c::src_clone(cs.0, &mut e) };
-                assert!(!n.is_null() && e == 0);
-                cs = C(n);
+                cs = cs.try_clone().unwrap();
             }
             _ => {}
         }
@@ -325,20 +301,20 @@ fn callback(conv: ConverterType, ch: usize, b: &mut Bytes, pool: &[f32]) {
         if fuzz_before_buffer() > before {
             // the C side continues the stream where the port's callback left it
             r.reset();
-            unsafe { c::src_reset(cs.0) };
+            cs.reset();
             script().last = None;
             let mut rs = rside.borrow_mut();
             rs.ended = false;
             (script().side.k, script().side.ended) = (rs.k, false);
             continue;
         }
-        let nc = unsafe { c::src_callback_read(cs.0, q, m as c_long, co.as_mut_ptr()) };
+        let nc = cs.callback_read(q, &mut co[..m * ch]);
         let ctx = format!("callback {conv:?} ch {ch} call {calls}: frames {m} ratio {q}");
         match got {
             Ok(g) => assert_eq!(g as c_long, nc, "{ctx}"),
             Err(x) => {
                 assert_eq!(nc, 0, "{ctx}");
-                assert_eq!(x.code(), Some(unsafe { c::src_error(cs.0) }), "{ctx}");
+                assert_eq!(x.code(), Some(cs.raw().error), "{ctx}");
             }
         }
         assert!(

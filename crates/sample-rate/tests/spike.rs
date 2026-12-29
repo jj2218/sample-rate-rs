@@ -1,7 +1,7 @@
 //! The oracle's 60 pinned spike hashes (`libsamplerate_sys::SPIKE_HASHES`, measured with the C
 //! before the port) reproduced through this crate's API: 5 converters × 1/2/6 channels × 4
-//! ratios, each `simple` on float plus `Resampler::process` in 1000-frame chunks with the ratio
-//! varying per chunk (varispeed) and 16-bit I/O (`short_to_float`, `float_to_short`): the
+//! ratios, each `convert_into` on float plus `Resampler::process` in 1000-frame chunks with the
+//! ratio varying per chunk (varispeed) and 16-bit I/O (`short_to_float`, `float_to_short`): the
 //! harness of `libsamplerate-sys/tests/oracle.rs`, the C calls replaced by the port's. The
 //! hashes are of little-endian bytes (`to_le_bytes`), as the C's on the x86-64 it was measured on.
 #![allow(unsafe_code)] // one FFI call: the oracle's test signal

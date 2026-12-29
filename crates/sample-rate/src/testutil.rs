@@ -1,7 +1,7 @@
 //! Test helpers: a deterministic random generator for reproducible inputs, signal classes, bits.
 
 /// Deterministic xorshift64* generator: reproducible inputs without extra dependencies.
-pub struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self {

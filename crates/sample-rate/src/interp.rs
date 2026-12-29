@@ -1,15 +1,7 @@
 //! The linear interpolator (`src_linear.c`) and the zero-order hold (`src_zoh.c`): the same
 //! state (`LINEAR_DATA` = `ZOH_DATA`) and loop, different output.
 
-use crate::{Common, Data, Error, fmod_one, hit, is_bad_src_ratio, lrint};
-
-/// [`hit`] numbers: the linear previous frame from `last_value` (the C reads before its input),
-/// the first loop out of input, the input index past the input, a ratio ramp, no input.
-pub(crate) const HIT_LAST_VALUE: usize = 0;
-pub(crate) const HIT_FIRST_BREAK: usize = 1;
-pub(crate) const HIT_PAST_INPUT: usize = 2;
-pub(crate) const HIT_RAMP: usize = 3;
-pub(crate) const HIT_NO_INPUT: usize = 4;
+use crate::{Common, Data, Error, Hit, hit, is_bad_src_ratio, ramp, split_index};
 
 /// `SRC_MIN_RATIO_DIFF`.
 const SRC_MIN_RATIO_DIFF: f64 = 1e-20;
@@ -81,7 +73,7 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
     data: &mut Data<'_>,
 ) -> Result<(), Error> {
     if data.input_frames <= 0 {
-        hit(HIT_NO_INPUT);
+        hit(Hit::InterpNoInput);
         return Ok(());
     }
     let ch = if CH == 0 { st.channels as usize } else { CH };
@@ -117,13 +109,18 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
         };
         // ZOH never breaks here: its need, ch * input_index, is below ch, and in_count >= ch.
         if p.in_used as f64 + need >= p.in_count as f64 {
-            hit(HIT_FIRST_BREAK);
+            hit(Hit::InterpFirstBreak);
             break;
         }
-        if p.out_count > 0 && (st.last_ratio - data.src_ratio).abs() > SRC_MIN_RATIO_DIFF {
-            hit(HIT_RAMP);
-            src_ratio = st.last_ratio
-                + p.out_gen as f64 * (data.src_ratio - st.last_ratio) / p.out_count as f64;
+        if let Some(r) = ramp(
+            st.last_ratio,
+            data.src_ratio,
+            p.out_gen,
+            p.out_count,
+            SRC_MIN_RATIO_DIFF,
+        ) {
+            hit(Hit::InterpRamp);
+            src_ratio = r;
         }
         for c in 0..ch {
             let last = f64::from(p.last_value[c]);
@@ -138,8 +135,8 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
         input_index += 1.0 / src_ratio;
     }
 
-    let rem = fmod_one(input_index);
-    p.in_used += chl * lrint(input_index - rem);
+    let (whole, rem) = split_index(input_index);
+    p.in_used += chl * whole;
     input_index = rem;
 
     // Main processing loop.
@@ -153,10 +150,15 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
         if !(p.out_gen < p.out_count && more) {
             break;
         }
-        if p.out_count > 0 && (st.last_ratio - data.src_ratio).abs() > SRC_MIN_RATIO_DIFF {
-            hit(HIT_RAMP);
-            src_ratio = st.last_ratio
-                + p.out_gen as f64 * (data.src_ratio - st.last_ratio) / p.out_count as f64;
+        if let Some(r) = ramp(
+            st.last_ratio,
+            data.src_ratio,
+            p.out_gen,
+            p.out_count,
+            SRC_MIN_RATIO_DIFF,
+        ) {
+            hit(Hit::InterpRamp);
+            src_ratio = r;
         }
         let (used, at) = (p.in_used as usize, p.out_gen as usize);
         let out = &mut data.data_out[at..at + ch];
@@ -170,7 +172,7 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
             }
         } else {
             // Linear only, given the loop above (ZOH's leaves in_used >= ch).
-            hit(HIT_LAST_VALUE);
+            hit(Hit::InterpLastValue);
             if LINEAR {
                 lerp::<CH>(out, &p.last_value, &din[used..used + ch], input_index);
             } else {
@@ -180,13 +182,13 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
         p.out_gen += chl;
         // Figure out the next index.
         input_index += 1.0 / src_ratio;
-        let rem = fmod_one(input_index);
-        p.in_used += chl * lrint(input_index - rem);
+        let (whole, rem) = split_index(input_index);
+        p.in_used += chl * whole;
         input_index = rem;
     }
 
     if p.in_used > p.in_count {
-        hit(HIT_PAST_INPUT);
+        hit(Hit::InterpPastInput);
         input_index += ((p.in_used - p.in_count) / chl) as f64;
         p.in_used = p.in_count;
     }

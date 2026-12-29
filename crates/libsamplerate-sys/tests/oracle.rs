@@ -106,6 +106,10 @@ fn hashes(api: lsr::Api) -> Vec<u64> {
 #[cfg(lsr_v3)]
 const CONTRACTED: [usize; 4] = [51, 55, 56, 59];
 
+/// The toolchain the speed copies' relation to strict was measured with (`env!("C_TOOLCHAIN")`).
+#[cfg(any(lsr_deb, lsr_v3))]
+const SPEED_TOOLCHAIN: &str = "gcc 12.2.0, glibc 2.36";
+
 #[test]
 fn oracle_hashes() {
     let strict = hashes(lsr::STRICT);
@@ -117,25 +121,40 @@ fn oracle_hashes() {
         "strict copy differs from the spike in cases {bad:?}"
     );
     let mut line = String::from("oracle: 60/60 spike hashes (strict)");
+    // The speed copies' outputs (no strictness) hold on the toolchain they were measured with;
+    // elsewhere their relation to strict is printed, not asserted.
+    #[cfg(any(lsr_deb, lsr_v3))]
+    let measured = option_env!("C_TOOLCHAIN") == Some(SPEED_TOOLCHAIN);
     #[cfg(lsr_deb)]
     {
-        assert_eq!(
-            hashes(lsr::DEB.unwrap()),
-            strict,
-            "the Debian-flags copy differs from strict"
+        let same = hashes(lsr::DEB.unwrap()) == strict;
+        assert!(
+            same || !measured,
+            "the Debian-flags copy differs from strict ({SPEED_TOOLCHAIN})"
         );
-        line += ", deb = strict";
+        line += if same {
+            ", deb = strict"
+        } else {
+            ", deb ≠ strict"
+        };
     }
     // the v3 copy only where this CPU runs it
     #[cfg(lsr_v3)]
     if let Some(v3) = lsr::v3() {
         let v3 = hashes(v3);
         let diff: Vec<usize> = (0..60).filter(|&i| v3[i] != strict[i]).collect();
-        assert_eq!(
-            diff, CONTRACTED,
-            "the x86-64-v3 copy is not the contracted build"
+        assert!(
+            diff == CONTRACTED || !measured,
+            "the x86-64-v3 copy is not the contracted build: {diff:?} ({SPEED_TOOLCHAIN})"
         );
-        line += ", v3 contracted (linear ×4)";
+        line += &format!(", v3 differs in {diff:?}");
+    }
+    #[cfg(any(lsr_deb, lsr_v3))]
+    if !measured {
+        line += &format!(
+            " (built with {:?}, measured with {SPEED_TOOLCHAIN})",
+            option_env!("C_TOOLCHAIN")
+        );
     }
     println!("{line}");
 }

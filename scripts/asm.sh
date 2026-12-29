@@ -3,13 +3,10 @@
 # instructions, then the listing in target/asm.s. Use it when a kernel is slower than its vector
 # work suggests (index math, spills, unaligned reloads, SLP across the wrong loop showed up this
 # way). Usage: scripts/asm.sh <symbol regex>, e.g. 'cor_h_tm.*avx2_copy' or 'simd::cor_h_tm>'.
-# Portable path: RUSTFLAGS="--cfg portable". CRATE=<crate>: another codec (default amr-nb).
+# Portable path: RUSTFLAGS="--cfg portable". CRATE=<crate>: another codec.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# the first codec crate present (a product export has a subset)
-# the codec crates present (crates/*/ but the -sys oracles), as test.sh and the justfile's CODECS
-codecs() { for c in crates/*/; do c=${c%/}; c=${c#crates/}; [[ $c == *-sys ]] || echo "$c"; done; }
-first_codec() { codecs | head -1; }
+. scripts/lib.sh
 crate=${CRATE:-$(first_codec)}  # CRATE=<codec>: another one present
 case "${RUSTFLAGS:-}" in *portable*)
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/portable}" ;; esac

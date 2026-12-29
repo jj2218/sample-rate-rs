@@ -1,31 +1,21 @@
 //! The band-limited sinc converters (`src_sinc.c`). The C has one process and one dot-product
 //! function per channel layout (mono, stereo, quad, hex, any): the same arithmetic in the same
-//! order per channel, so here one generic function over the layout (`CH` 1, 2, 4, 6; 0 = any
+//! order per channel, so here one generic function over the layout (`CH` 1, 2, 4, 6, 8; 0 = any
 //! count) and the tap kernel ([`Kernel`]); mono differs only in its termination test (`>` where
 //! the others have `>=`).
 
 use crate::{
-    Common, ConverterType, Data, Error, SRC_MAX_RATIO, fmod_one, hit, is_bad_src_ratio, lrint,
+    Common, ConverterType, Data, Error, Hit, SRC_MAX_RATIO, hit, is_bad_src_ratio, lrint, ramp,
+    split_index,
 };
 use std::sync::OnceLock;
 
-/// [`hit`] numbers (after [`crate::interp`]'s): `prepare_data`'s initial fill, append, move
-/// back, end of input, end of input moved down, end padding clipped; the termination test, the
-/// filter's left half clipped at the buffer start, a ratio ramp, too little input to go on.
-pub(crate) const HIT_INITIAL: usize = 5;
-pub(crate) const HIT_APPEND: usize = 6;
-pub(crate) const HIT_MOVE: usize = 7;
-pub(crate) const HIT_END: usize = 8;
-pub(crate) const HIT_END_MOVE: usize = 9;
-pub(crate) const HIT_END_CLIPPED: usize = 10;
-pub(crate) const HIT_TERMINATE: usize = 11;
-pub(crate) const HIT_UNDERFLOW: usize = 12;
-pub(crate) const HIT_RAMP: usize = 13;
-pub(crate) const HIT_STARVED: usize = 14;
-pub(crate) const HIT_BEFORE_BUFFER: usize = 16;
-
 /// `SHIFT_BITS`: the filter index's fixed-point fraction bits.
 pub(crate) const SHIFT_BITS: u32 = 12;
+
+/// `sinc_vari_process`'s ratio-ramp threshold (the C's literal `1e-10`; the linear and ZOH
+/// converters' `SRC_MIN_RATIO_DIFF` is 1e-20).
+const SINC_MIN_RATIO_DIFF: f64 = 1e-10;
 /// `FP_ONE`.
 const FP_ONE: f64 = (1i32 << SHIFT_BITS) as f64;
 /// `INV_FP_ONE`.
@@ -54,7 +44,7 @@ fn fp_fraction_part(x: i32) -> i32 {
 }
 
 /// `fp_to_double`.
-fn fp_to_double(x: i32) -> f64 {
+pub(crate) fn fp_to_double(x: i32) -> f64 {
     f64::from(fp_fraction_part(x)) * INV_FP_ONE
 }
 
@@ -182,7 +172,7 @@ pub(crate) struct Filter {
     pub src_ratio: f64,
     pub input_index: f64,
     pub coeffs: &'static [f32],
-    /// The coefficients' [`Polyphase`] table (built when a vector kernel first needs it).
+    /// The coefficients' [`Polyphase`] table (built in `Filter::new`: `simd::prepare`).
     #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
     pub polyphase: &'static OnceLock<Polyphase>,
     pub b_current: i32,
@@ -334,7 +324,7 @@ fn calc_output<const CH: usize, K: Kernel>(
 
     if data_index < 0 {
         // Avoid underflow access to filter->buffer.
-        hit(HIT_UNDERFLOW);
+        hit(Hit::SincUnderflow);
         let steps = int_div_ceil(-data_index, chi);
         debug_assert!(steps <= int_div_ceil(filter_index, increment)); // the C's assert
         filter_index -= increment * steps;
@@ -367,7 +357,7 @@ fn calc_output<const CH: usize, K: Kernel>(
 
     // The two halves' sums are independent chains, each in the C's order: their taps
     // interleaved (the first `done` by the lane kernel), then the longer one's rest.
-    // The C asserts every tap below `b_end`; with the end padding clipped (`HIT_END_CLIPPED`,
+    // The C asserts every tap below `b_end`; with the end padding clipped (`Hit::SincEndClipped`,
     // `b_end == b_len`) the right half's first tap can reach `ch - 1` samples past it, into the
     // guard samples `reset` fills (the C reads them too and its assert fires): there only the
     // memory bound holds (`buffer` is `b_len + ch` samples).
@@ -417,23 +407,6 @@ fn calc_output<const CH: usize, K: Kernel>(
     }
 }
 
-/// `sinc_mono_vari_process` … `sinc_multichan_vari_process`: one copy per common layout.
-pub(crate) fn sinc_vari_process(
-    st: &mut Common,
-    filter: &mut Filter,
-    data: &mut Data<'_>,
-) -> Result<(), Error> {
-    use crate::simd::sinc_vari_process as p;
-    match st.channels {
-        1 => p::<1>(st, filter, data),
-        2 => p::<2>(st, filter, data),
-        4 => p::<4>(st, filter, data),
-        6 => p::<6>(st, filter, data),
-        8 => p::<8>(st, filter, data),
-        _ => p::<0>(st, filter, data),
-    }
-}
-
 /// The process loop for `CH` channels (0: any count) with tap kernel `k` (see [`crate::simd`]).
 #[inline(always)]
 pub(crate) fn vari_process<const CH: usize, K: Kernel>(
@@ -471,9 +444,9 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
     let half_filter_chan_len = channels * (lrint(count) + 1) as i32;
 
     let mut input_index = st.last_position;
-    let rem = fmod_one(input_index);
-    filter.b_current = ((i64::from(filter.b_current) + chl * lrint(input_index - rem))
-        % i64::from(filter.b_len)) as i32;
+    let (whole, rem) = split_index(input_index);
+    filter.b_current =
+        ((i64::from(filter.b_current) + chl * whole) % i64::from(filter.b_len)) as i32;
     input_index = rem;
 
     let terminate = 1.0 / src_ratio + 1e-20;
@@ -490,7 +463,7 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
             r?;
             samples_in_hand = (filter.b_end - filter.b_current + filter.b_len) % filter.b_len;
             if samples_in_hand <= half_filter_chan_len {
-                hit(HIT_STARVED);
+                hit(Hit::SincStarved);
                 break;
             }
         }
@@ -500,16 +473,20 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
             let t = f64::from(filter.b_current) + input_index + terminate;
             let end = f64::from(filter.b_real_end);
             if if ch == 1 { t > end } else { t >= end } {
-                hit(HIT_TERMINATE);
+                hit(Hit::SincTerminate);
                 break;
             }
         }
 
-        if filter.out_count > 0 && (st.last_ratio - data.src_ratio).abs() > 1e-10 {
-            hit(HIT_RAMP);
-            src_ratio = st.last_ratio
-                + filter.out_gen as f64 * (data.src_ratio - st.last_ratio)
-                    / filter.out_count as f64;
+        if let Some(r) = ramp(
+            st.last_ratio,
+            data.src_ratio,
+            filter.out_gen,
+            filter.out_count,
+            SINC_MIN_RATIO_DIFF,
+        ) {
+            hit(Hit::SincRamp);
+            src_ratio = r;
         }
 
         let float_increment =
@@ -567,9 +544,9 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
 
         // Figure out the next index.
         input_index += 1.0 / src_ratio;
-        let rem = fmod_one(input_index);
-        filter.b_current = ((i64::from(filter.b_current) + chl * lrint(input_index - rem))
-            % i64::from(filter.b_len)) as i32;
+        let (whole, rem) = split_index(input_index);
+        filter.b_current =
+            ((i64::from(filter.b_current) + chl * whole) % i64::from(filter.b_len)) as i32;
         input_index = rem;
     }
 
@@ -599,17 +576,17 @@ fn prepare_data(
     if filter.b_current == 0 {
         // Initial state. Set up zeros at the start of the buffer and then load new data after
         // that.
-        hit(HIT_INITIAL);
+        hit(Hit::SincInitial);
         len = filter.b_len - 2 * half_filter_chan_len;
         filter.b_current = half_filter_chan_len;
         filter.b_end = half_filter_chan_len;
     } else if filter.b_end + half_filter_chan_len + channels < filter.b_len {
         // Load data at current end position.
-        hit(HIT_APPEND);
+        hit(Hit::SincAppend);
         len = (filter.b_len - filter.b_current - half_filter_chan_len).max(0);
     } else {
         // Move data at end of buffer back to the start of the buffer.
-        hit(HIT_MOVE);
+        hit(Hit::SincMove);
         len = filter.b_end - filter.b_current;
         move_down(filter, half_filter_chan_len, len);
         // Now load data at current end of buffer.
@@ -638,10 +615,10 @@ fn prepare_data(
     {
         // Handle the case where all data in the current buffer has been consumed and this is
         // the last buffer.
-        hit(HIT_END);
+        hit(Hit::SincEnd);
         if filter.b_len - filter.b_end < half_filter_chan_len + 5 {
             // If necessary, move data down to the start of the buffer.
-            hit(HIT_END_MOVE);
+            hit(Hit::SincEndMove);
             len = filter.b_end - filter.b_current;
             move_down(filter, half_filter_chan_len, len);
         }
@@ -650,7 +627,7 @@ fn prepare_data(
         len = half_filter_chan_len + 5;
 
         if len < 0 || filter.b_end + len > filter.b_len {
-            hit(HIT_END_CLIPPED);
+            hit(Hit::SincEndClipped);
             len = filter.b_len - filter.b_end;
         }
 
@@ -670,7 +647,7 @@ fn prepare_data(
 fn move_down(filter: &mut Filter, half_filter_chan_len: i32, len: i32) {
     let missing = (half_filter_chan_len - filter.b_current).max(0) as usize;
     if missing > 0 {
-        hit(HIT_BEFORE_BUFFER);
+        hit(Hit::SincBeforeBuffer);
     }
     let from = (filter.b_current - half_filter_chan_len).max(0) as usize;
     let count = (half_filter_chan_len + len) as usize - missing;

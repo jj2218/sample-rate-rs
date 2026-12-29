@@ -1,7 +1,9 @@
 //! FFI to libsamplerate 0.2.2, used only as a test and benchmark oracle (strict IEEE float:
 //! `build.rs`). The crate root is the strict copy; on x86-64 `deb` (Debian's flags) and `v3`
 //! (`-O3 -march=x86-64-v3`) are the speed bar. Signatures mirror `include/samplerate.h`.
-#![allow(unsafe_code, missing_docs)]
+
+/// The workbench's `.cache/` (the main checkout's from a git worktree): the downloads.
+pub const CACHE_DIR: &str = env!("CACHE_DIR");
 
 use std::ffi::{c_char, c_double, c_int, c_long, c_short, c_void};
 
@@ -261,6 +263,10 @@ pub struct Api {
     pub new: unsafe extern "C" fn(c_int, c_int, *mut c_int) -> *mut SrcState,
     pub process: unsafe extern "C" fn(*mut SrcState, *mut SrcData) -> c_int,
     pub delete: unsafe extern "C" fn(*mut SrcState) -> *mut SrcState,
+    pub clone: unsafe extern "C" fn(*mut SrcState, *mut c_int) -> *mut SrcState,
+    pub reset: unsafe extern "C" fn(*mut SrcState) -> c_int,
+    pub set_ratio: unsafe extern "C" fn(*mut SrcState, c_double) -> c_int,
+    pub callback_read: unsafe extern "C" fn(*mut SrcState, c_double, c_long, *mut f32) -> c_long,
     pub s2f: unsafe extern "C" fn(*const c_short, *mut f32, c_int),
     pub f2s: unsafe extern "C" fn(*const f32, *mut c_short, c_int),
 }
@@ -273,6 +279,10 @@ macro_rules! api_of {
             new: m::src_new,
             process: m::src_process,
             delete: m::src_delete,
+            clone: m::src_clone,
+            reset: m::src_reset,
+            set_ratio: m::src_set_ratio,
+            callback_read: m::src_callback_read,
             s2f: m::src_short_to_float_array,
             f2s: m::src_float_to_short_array,
         }
@@ -304,4 +314,124 @@ pub fn v3() -> Option<Api> {
         return Some(api_of!(v3));
     }
     None
+}
+
+/// An owned `SRC_STATE` of one copy ([`Api`]), freed on drop.
+pub struct State {
+    st: *mut SrcState,
+    api: Api,
+    channels: usize,
+}
+
+impl State {
+    /// `src_new`: `converter` (`SRC_*`) over `channels`; the C's error code if it refuses.
+    pub fn new(api: Api, converter: c_int, channels: usize) -> Result<Self, c_int> {
+        let mut e = 0;
+        // SAFETY: a plain constructor; the result is checked.
+        let st = unsafe { (api.new)(converter, channels as c_int, &mut e) };
+        if st.is_null() || e != 0 {
+            return Err(e);
+        }
+        Ok(Self { st, api, channels })
+    }
+
+    /// `src_callback_new` (the strict copy): `cb` reads `data`.
+    ///
+    /// # Safety
+    /// `data` stays valid for `cb` while the state lives, and `cb` upholds `src_callback_t`'s
+    /// contract (its frames stay readable until the next call).
+    pub unsafe fn callback_new(
+        cb: SrcCallback,
+        converter: c_int,
+        channels: usize,
+        data: *mut c_void,
+    ) -> Result<Self, c_int> {
+        let mut e = 0;
+        // SAFETY: the caller's contract.
+        let st = unsafe { src_callback_new(cb, converter, channels as c_int, &mut e, data) };
+        if st.is_null() || e != 0 {
+            return Err(e);
+        }
+        Ok(Self {
+            st,
+            api: STRICT,
+            channels,
+        })
+    }
+
+    /// `src_clone` (a callback state's clone shares its callback data).
+    pub fn try_clone(&self) -> Result<Self, c_int> {
+        let mut e = 0;
+        // SAFETY: a live state.
+        let st = unsafe { (self.api.clone)(self.st, &mut e) };
+        if st.is_null() || e != 0 {
+            return Err(e);
+        }
+        Ok(Self { st, ..*self })
+    }
+
+    /// `src_reset`.
+    pub fn reset(&mut self) -> c_int {
+        // SAFETY: a live state.
+        unsafe { (self.api.reset)(self.st) }
+    }
+
+    /// `src_set_ratio`.
+    pub fn set_ratio(&mut self, ratio: f64) -> c_int {
+        // SAFETY: a live state.
+        unsafe { (self.api.set_ratio)(self.st, ratio) }
+    }
+
+    /// `src_process` of the whole frames in `input` from frame `at` into `output`: the C's
+    /// error code and frames used and generated. The frame before `at` is the one the linear
+    /// converter may read (`src_linear.c` reads before `data_in`; at 0 it reads out of
+    /// bounds, as the C does).
+    pub fn process(
+        &mut self,
+        input: &[f32],
+        at: usize,
+        output: &mut [f32],
+        ratio: f64,
+        eoi: bool,
+    ) -> (c_int, c_long, c_long) {
+        let ch = self.channels;
+        assert!(
+            input.len().is_multiple_of(ch)
+                && output.len().is_multiple_of(ch)
+                && at * ch <= input.len()
+        );
+        let mut d = SrcData {
+            data_in: input[at * ch..].as_ptr(),
+            data_out: output.as_mut_ptr(),
+            input_frames: (input.len() / ch - at) as c_long,
+            output_frames: (output.len() / ch) as c_long,
+            input_frames_used: -1,
+            output_frames_gen: -1,
+            end_of_input: c_int::from(eoi),
+            src_ratio: ratio,
+        };
+        // SAFETY: `d` describes live buffers of the stated sizes; the state is live.
+        let e = unsafe { (self.api.process)(self.st, &mut d) };
+        (e, d.input_frames_used, d.output_frames_gen)
+    }
+
+    /// `src_callback_read` of `output.len() / channels` frames: the frames read.
+    pub fn callback_read(&mut self, ratio: f64, output: &mut [f32]) -> c_long {
+        let frames = (output.len() / self.channels) as c_long;
+        // SAFETY: `output` holds the frames; a callback state's data is live (`callback_new`).
+        unsafe { (self.api.callback_read)(self.st, ratio, frames, output.as_mut_ptr()) }
+    }
+
+    /// The C's whole state (`SRC_STATE`), for comparisons.
+    pub fn raw(&self) -> &internal::SrcStateRaw {
+        // SAFETY: SrcStateRaw mirrors `struct SRC_STATE_tag` (checked by the magic markers).
+        unsafe { &*self.st.cast::<internal::SrcStateRaw>() }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // SAFETY: from src_new/src_clone/src_callback_new, freed once.
+        unsafe { (self.api.delete)(self.st) };
+    }
 }

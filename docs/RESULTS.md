@@ -26,6 +26,12 @@ the source's and its output the same at -O0…-O3 and on aarch64: the port keeps
   first tap reads up to `channels - 1` guard samples past the data (best sinc, stereo, ratio
   0.0047545: `end_reads_the_guard`); the port reads the same guard values, the output that of
   the C built with `-DNDEBUG` (803 frames, bit for bit), and asserts only the memory bound.
+- Below a ratio of 1/192 the C's sinc converters can leave out the end of the signal, and the
+  port with them (`low_ratio_tail_is_cut_as_in_the_c`): the buffer holds three filter halves at
+  1/256, so when the input ends in a large call the end padding is clipped and the last output
+  frames never come, all input reported used. Measured on 40 lengths per ratio and call size: at
+  most 44 frames, at 1/256 with calls of 16,384 frames or more; none at 1/192 and above, none
+  with calls of at most 512 frames; zero-order hold and linear are not affected.
 - libsamplerate's own tests (its 13 `make check` programs, ported: `tests/upstream`): green,
   their thresholds unchanged (SNR, bandwidth, output lengths, termination, reset, clone).
 - x86-64 and aarch64 (qemu); the tests run with overflow checks on.

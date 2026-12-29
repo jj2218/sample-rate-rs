@@ -112,30 +112,14 @@ fn rust(conv: ConverterType, ch: usize, pcm: &[f32], out: &mut Vec<f32>) {
     });
 }
 
-#[allow(unsafe_code)]
 fn c_run(api: c::Api, conv: ConverterType, ch: usize, pcm: &[f32], out: &mut Vec<f32>) {
-    let (mut err, ratio) = (0, ratio());
-    // SAFETY: a valid converter and channel count; the state is deleted below.
-    let st = unsafe { (api.new)(conv.index(), ch as i32, &mut err) };
-    assert!(!st.is_null(), "src_new: error {err}");
+    let ratio = ratio();
+    let mut st = c::State::new(api, conv.index(), ch).unwrap_or_else(|e| panic!("src_new: {e}"));
     drive(ch, pcm, out, |i, o, eoi| {
-        let mut d = c::SrcData {
-            data_in: i.as_ptr(),
-            data_out: o.as_mut_ptr(),
-            input_frames: (i.len() / ch) as _,
-            output_frames: (o.len() / ch) as _,
-            input_frames_used: 0,
-            output_frames_gen: 0,
-            end_of_input: eoi.into(),
-            src_ratio: ratio,
-        };
-        // SAFETY: the buffers outlive the call and hold the frame counts given.
-        let e = unsafe { (api.process)(st, &mut d) };
+        let (e, used, gen_) = st.process(i, 0, o, ratio, eoi);
         assert_eq!(e, 0, "src_process");
-        (d.input_frames_used as usize, d.output_frames_gen as usize)
+        (used as usize, gen_ as usize)
     });
-    // SAFETY: created above, deleted once.
-    unsafe { (api.delete)(st) };
 }
 
 fn main() {

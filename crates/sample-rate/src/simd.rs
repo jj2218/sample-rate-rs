@@ -3,9 +3,10 @@
 //!
 //! Each sinc layout's process loop (`sinc::vari_process`) has a portable copy and an AVX2 copy
 //! of the same source (`#[target_feature(enable = "avx2")]`), picked per call from
-//! `is_x86_feature_detected!` (std caches the answer). The vector tap kernel ([`Avx2`]'s
-//! [`Kernel`]) covers mono and stereo; the other layouts' AVX2 copies run the scalar loop. It
-//! computes four taps' products per vector, exactly as the C computes each (the
+//! `is_x86_feature_detected!` (std caches the answer). Two vector tap kernels: [`Avx2`] (any
+//! ratio) and [`Poly`] (ratio >= 1, the [`Polyphase`] table); both cover layouts 1, 2, 4 and 6,
+//! while 8 channels and any count run the scalar loop in the AVX2 copy. Each computes four
+//! taps' products per vector, exactly as the C computes each (the
 //! f32 coefficient difference, the f64 interpolation and product: separate multiplies and adds,
 //! no FMA), and adds them to each half's sum one at a time in the C's order: the lanes hold the
 //! independent sums (left, right; per channel), never parts of one. `--cfg portable` compiles
@@ -14,21 +15,30 @@
 
 use crate::sinc::{Filter, Portable, vari_process};
 #[cfg(all(target_arch = "x86_64", not(portable)))]
-use crate::sinc::{INV_FP_ONE, Kernel, Polyphase, SHIFT_BITS};
+use crate::sinc::{Kernel, Polyphase, SHIFT_BITS, fp_to_double};
 use crate::{Common, Data, Error};
 
-/// [`crate::hit`] numbers: the AVX2 kernel did blocks (the dispatch picked it), the polyphase
-/// kernel did, the 4/6-channel lanes did (either kernel).
-#[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
-pub(crate) const HIT_AVX2_BLOCKS: usize = 17;
-#[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
-pub(crate) const HIT_POLY_BLOCKS: usize = 19;
-#[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
-pub(crate) const HIT_LANES_BLOCKS: usize = 20;
+/// `sinc_mono_vari_process` … `sinc_multichan_vari_process`: [`crate::sinc::vari_process`],
+/// one copy per common layout (1, 2, 4, 6, 8 channels; any other count), on the best
+/// instruction set here.
+pub(crate) fn sinc_vari_process(
+    st: &mut Common,
+    filter: &mut Filter,
+    data: &mut Data<'_>,
+) -> Result<(), Error> {
+    match st.channels {
+        1 => dispatch::<1>(st, filter, data),
+        2 => dispatch::<2>(st, filter, data),
+        4 => dispatch::<4>(st, filter, data),
+        6 => dispatch::<6>(st, filter, data),
+        8 => dispatch::<8>(st, filter, data),
+        _ => dispatch::<0>(st, filter, data),
+    }
+}
 
 /// [`crate::sinc::vari_process`] for `CH` channels (0: any count) on the best instruction set
 /// here.
-pub(crate) fn sinc_vari_process<const CH: usize>(
+fn dispatch<const CH: usize>(
     st: &mut Common,
     filter: &mut Filter,
     data: &mut Data<'_>,
@@ -122,7 +132,7 @@ impl Kernel for Avx2 {
             }
             _ => return 0,
         }
-        crate::hit(HIT_AVX2_BLOCKS);
+        crate::hit(crate::Hit::Avx2Blocks);
         4 * blocks
     }
 }
@@ -163,8 +173,7 @@ impl Kernel for Poly {
         // the taps' coefficient pairs (`Polyphase::taps` checks they are the filter's) and each
         // half's fraction
         let (l, r) = (t.taps(fl, n), t.taps(fr, n));
-        let frac = |f: i32| f64::from(f & ((1 << SHIFT_BITS) - 1)) * INV_FP_ONE;
-        let (fl, fr) = ((l.0, l.1, frac(fl)), (r.0, r.1, frac(fr)));
+        let (fl, fr) = ((l.0, l.1, fp_to_double(fl)), (r.0, r.1, fp_to_double(fr)));
         // SAFETY: `avx2` proves AVX2; the kernels check their own bounds.
         unsafe {
             match CH {
@@ -180,7 +189,7 @@ impl Kernel for Poly {
                 _ => return 0,
             }
         }
-        crate::hit(HIT_POLY_BLOCKS);
+        crate::hit(crate::Hit::PolyBlocks);
         n
     }
 }
@@ -188,6 +197,45 @@ impl Kernel for Poly {
 #[cfg(all(target_arch = "x86_64", not(portable)))]
 mod avx2 {
     use std::arch::x86_64::*;
+
+    // Safe unaligned loads and stores: the array is the vector's width.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld4(a: &[f32; 4]) -> __m128 {
+        // SAFETY: 16 bytes.
+        unsafe { _mm_loadu_ps(a.as_ptr()) }
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld8(a: &[f32; 8]) -> __m256 {
+        // SAFETY: 32 bytes.
+        unsafe { _mm256_loadu_ps(a.as_ptr()) }
+    }
+    /// Two floats in the low half (`movq`).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld2(a: &[f32; 2]) -> __m128 {
+        // SAFETY: 8 bytes.
+        _mm_castsi128_ps(unsafe { _mm_loadl_epi64(a.as_ptr().cast()) })
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ld4d(a: &[f64; 4]) -> __m256d {
+        // SAFETY: 32 bytes.
+        unsafe { _mm256_loadu_pd(a.as_ptr()) }
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn st4d(a: &mut [f64; 4], v: __m256d) {
+        // SAFETY: 32 bytes.
+        unsafe { _mm256_storeu_pd(a.as_mut_ptr(), v) }
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn st2d(a: &mut [f64; 2], v: __m128d) {
+        // SAFETY: 16 bytes.
+        unsafe { _mm_storeu_pd(a.as_mut_ptr(), v) }
+    }
 
     /// The coefficient loads' bounds: `blocks` blocks of 4 taps per half fit `lx`/`rx` (`ch`
     /// samples per tap), and every tap's filter index lies in `[0, max(fl, fr)]` with its
@@ -220,6 +268,47 @@ mod avx2 {
     fn check_rejects_a_last_tap_below_zero() {
         // 3 blocks, increment 300: the last tap's index is fl - 11 * 300 = -1.
         check(&[0.0; 4096], &[0.0; 12], &[0.0; 12], 1, 3, 3299, 4000, 300);
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[should_panic]
+    fn check_rejects_a_right_tap_below_zero() {
+        check(&[0.0; 4096], &[0.0; 12], &[0.0; 12], 1, 3, 4000, 3299, 300);
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[should_panic]
+    fn check_rejects_a_pair_past_the_table() {
+        // Index 3 of 4 coefficients: its pair would be coeffs[3], coeffs[4].
+        check(
+            &[0.0; 4],
+            &[0.0; 12],
+            &[0.0; 12],
+            1,
+            3,
+            3 << 12,
+            3 << 12,
+            300,
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn check_accepts_the_last_valid_taps() {
+        // The tests above, one step inside each bound.
+        check(&[0.0; 4], &[0.0; 12], &[0.0; 12], 1, 3, 3300, 3300, 300);
+        check(
+            &[0.0; 5],
+            &[0.0; 12],
+            &[0.0; 12],
+            1,
+            3,
+            3 << 12,
+            3 << 12,
+            300,
+        );
     }
 
     /// Four taps' interpolated coefficients (`icoeff`), at filter indices `fi`: `coeffs[i] +
@@ -302,7 +391,8 @@ mod avx2 {
     /// `coeffs[i + 1 - k * increment]`, in tap order) and its fraction.
     pub(super) type Rows<'a> = (&'a [f32], &'a [f32], f64);
 
-    /// The polyphase source: each call the next four taps' coefficients of `rows`.
+    /// The polyphase source: each call the next four taps' coefficients of `rows` (unchecked
+    /// loads: a bounds check per row and block cost up to 14% instructions, best1).
     ///
     /// # Safety
     /// The returned closure is called at most `blocks = rows.0.len() / 4` times, and `rows.1`
@@ -357,13 +447,12 @@ mod avx2 {
         right: f64,
     ) -> (f64, f64) {
         let mut lr = _mm_setr_pd(left, right);
-        let nr = rx.len();
-        for b in 0..blocks {
+        // the taps' samples per block, left from the start, right from the end
+        let (xls, xrs) = (lx.as_chunks::<4>().0, rx.as_rchunks::<4>().1);
+        assert!(blocks <= xls.len().min(xrs.len()));
+        for (xl, xr) in xls.iter().zip(xrs.iter().rev()).take(blocks) {
             let (cl, cr) = (cl(), cr());
-            let xl = &lx[4 * b..4 * b + 4];
-            let xr = &rx[nr - 4 * b - 4..nr - 4 * b];
-            // SAFETY: 4 floats each (the slices above).
-            let (xl, xr) = unsafe { (_mm_loadu_ps(xl.as_ptr()), _mm_loadu_ps(xr.as_ptr())) };
+            let (xl, xr) = (ld4(xl), ld4(xr));
             let pl = _mm256_mul_pd(cl, _mm256_cvtps_pd(xl));
             let pr = _mm256_mul_pd(cr, _mm256_cvtps_pd(_mm_shuffle_ps::<0x1b>(xr, xr)));
             let (pl0, pl1) = (_mm256_castpd256_pd128(pl), _mm256_extractf128_pd::<1>(pl));
@@ -374,8 +463,7 @@ mod avx2 {
             lr = _mm_add_pd(lr, _mm_unpackhi_pd(pl1, pr1));
         }
         let mut out = [0.0; 2];
-        // SAFETY: 2 doubles.
-        unsafe { _mm_storeu_pd(out.as_mut_ptr(), lr) };
+        st2d(&mut out, lr);
         (out[0], out[1])
     }
 
@@ -391,15 +479,13 @@ mod avx2 {
         blocks: usize,
         lr: [f64; 4],
     ) -> [f64; 4] {
-        // SAFETY: 4 doubles.
-        let mut acc = unsafe { _mm256_loadu_pd(lr.as_ptr()) };
-        let nr = rx.len();
-        for b in 0..blocks {
+        let mut acc = ld4d(&lr);
+        // the taps' samples per block, left from the start, right from the end
+        let (xls, xrs) = (lx.as_chunks::<8>().0, rx.as_rchunks::<8>().1);
+        assert!(blocks <= xls.len().min(xrs.len()));
+        for (xl, xr) in xls.iter().zip(xrs.iter().rev()).take(blocks) {
             let (cl, cr) = (cl(), cr());
-            let xl = &lx[8 * b..8 * b + 8];
-            let xr = &rx[nr - 8 * b - 8..nr - 8 * b];
-            // SAFETY: 8 floats each (the slices above).
-            let (xl, xr) = unsafe { (_mm256_loadu_ps(xl.as_ptr()), _mm256_loadu_ps(xr.as_ptr())) };
+            let (xl, xr) = (ld8(xl), ld8(xr));
             // Left: taps 0, 1 in the low half, 2, 3 in the high one, two channels each.
             let xl01 = _mm256_cvtps_pd(_mm256_castps256_ps128(xl));
             let xl23 = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(xl));
@@ -419,8 +505,7 @@ mod avx2 {
             acc = _mm256_add_pd(acc, _mm256_permute2f128_pd::<0x31>(pl23, pr23));
         }
         let mut out = [0.0; 4];
-        // SAFETY: 4 doubles.
-        unsafe { _mm256_storeu_pd(out.as_mut_ptr(), acc) };
+        st4d(&mut out, acc);
         out
     }
 
@@ -438,15 +523,12 @@ mod avx2 {
         right: &mut [f64],
     ) {
         assert!(CH == 4 || CH == 6);
-        crate::hit(super::HIT_LANES_BLOCKS);
+        crate::hit(crate::Hit::LanesBlocks);
         let (left, right) = (&mut left[..CH], &mut right[..CH]);
-        // SAFETY: CH >= 4 doubles each.
-        let (mut l03, mut r03) = unsafe {
-            (
-                _mm256_loadu_pd(left.as_ptr()),
-                _mm256_loadu_pd(right.as_ptr()),
-            )
-        };
+        let (mut l03, mut r03) = (
+            ld4d(left.first_chunk().unwrap()),
+            ld4d(right.first_chunk().unwrap()),
+        );
         let (mut l45, mut r45) = if CH == 6 {
             (
                 _mm_setr_pd(left[4], left[5]),
@@ -469,23 +551,13 @@ mod avx2 {
                         &lx[CH * t..CH * t + CH],
                         &rx[nr - CH * (t + 1)..nr - CH * t],
                     );
-                    let (x03, y03) =
-                        // SAFETY: CH >= 4 floats each (the slices above).
-                        unsafe { (_mm_loadu_ps(x.as_ptr()), _mm_loadu_ps(y.as_ptr())) };
+                    let (x03, y03) = (ld4(x.first_chunk().unwrap()), ld4(y.first_chunk().unwrap()));
                     l03 = _mm256_add_pd(l03, _mm256_mul_pd(c, _mm256_cvtps_pd(x03)));
                     r03 = _mm256_add_pd(r03, _mm256_mul_pd(d, _mm256_cvtps_pd(y03)));
                     if CH == 6 {
-                        let (x, y) = (&x[4..6], &y[4..6]);
-                        // SAFETY: 2 floats each (8 bytes, unaligned loads).
-                        let (x45, y45) = unsafe {
-                            (
-                                _mm_loadl_epi64(x.as_ptr().cast()),
-                                _mm_loadl_epi64(y.as_ptr().cast()),
-                            )
-                        };
                         let (x45, y45) = (
-                            _mm_cvtps_pd(_mm_castsi128_ps(x45)),
-                            _mm_cvtps_pd(_mm_castsi128_ps(y45)),
+                            _mm_cvtps_pd(ld2(x[4..].first_chunk().unwrap())),
+                            _mm_cvtps_pd(ld2(y[4..].first_chunk().unwrap())),
                         );
                         l45 = _mm_add_pd(l45, _mm_mul_pd(_mm256_castpd256_pd128(c), x45));
                         r45 = _mm_add_pd(r45, _mm_mul_pd(_mm256_castpd256_pd128(d), y45));
@@ -497,19 +569,11 @@ mod avx2 {
             tap!(2, 0xaa);
             tap!(3, 0xff);
         }
-        // SAFETY: CH >= 4 doubles each.
-        unsafe {
-            _mm256_storeu_pd(left.as_mut_ptr(), l03);
-            _mm256_storeu_pd(right.as_mut_ptr(), r03);
-        }
+        st4d(left.first_chunk_mut().unwrap(), l03);
+        st4d(right.first_chunk_mut().unwrap(), r03);
         if CH == 6 {
-            let (mut l, mut r) = ([0.0; 2], [0.0; 2]);
-            // SAFETY: 2 doubles each.
-            unsafe {
-                _mm_storeu_pd(l.as_mut_ptr(), l45);
-                _mm_storeu_pd(r.as_mut_ptr(), r45);
-            }
-            (left[4], left[5], right[4], right[5]) = (l[0], l[1], r[0], r[1]);
+            st2d(left[4..].first_chunk_mut().unwrap(), l45);
+            st2d(right[4..].first_chunk_mut().unwrap(), r45);
         }
     }
 
@@ -590,7 +654,7 @@ mod avx2 {
         right: f64,
     ) -> (f64, f64) {
         check_rows(&l, &r, blocks);
-        // SAFETY: `check_rows`; `sum1` calls each source `blocks` times.
+        // SAFETY: `check_rows`; the sum calls each source `blocks` times.
         let (cl, cr) = unsafe { (rows(l), rows(r)) };
         sum1(cl, cr, lx, rx, blocks, left, right)
     }
@@ -607,7 +671,7 @@ mod avx2 {
         lr: [f64; 4],
     ) -> [f64; 4] {
         check_rows(&l, &r, blocks);
-        // SAFETY: as in `poly1` (`sum2`).
+        // SAFETY: `check_rows`; the sum calls each source `blocks` times.
         let (cl, cr) = unsafe { (rows(l), rows(r)) };
         sum2(cl, cr, lx, rx, blocks, lr)
     }
@@ -625,14 +689,14 @@ mod avx2 {
         right: &mut [f64],
     ) {
         check_rows(&l, &r, blocks);
-        // SAFETY: as in `poly1` (`sum_lanes`).
+        // SAFETY: `check_rows`; the sum calls each source `blocks` times.
         let (cl, cr) = unsafe { (rows(l), rows(r)) };
         sum_lanes::<CH>(cl, cr, lx, rx, blocks, left, right);
     }
 }
 
 #[cfg(all(test, target_arch = "x86_64", not(portable)))]
-mod review_tests {
+mod tests {
     use super::*;
 
     /// Both AVX2 kernels run where the CPU has AVX2 and do 4 * (m / 4) taps of each half for
@@ -694,7 +758,14 @@ mod review_tests {
         if Avx2::detect().is_none() {
             return;
         }
-        let hits = || crate::HITS.with(|h| [h[HIT_AVX2_BLOCKS].get(), h[HIT_POLY_BLOCKS].get()]);
+        let hits = || {
+            crate::HITS.with(|h| {
+                [
+                    h[crate::Hit::Avx2Blocks as usize].get(),
+                    h[crate::Hit::PolyBlocks as usize].get(),
+                ]
+            })
+        };
         let sinc = [
             ConverterType::SincFastest,
             ConverterType::SincMediumQuality,
