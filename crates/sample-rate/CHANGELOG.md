@@ -3,6 +3,14 @@
 One section per release, newest first. The release commit in the repository carries the
 section of each crate it releases.
 
+## 0.1.3 (2026-12-30)
+Fixed
+- `convert` gives the whole signal below a ratio of 1/192 too: with a sinc converter the end of
+  the signal was missing (up to 142 output frames measured). Every other output is unchanged, bit
+  for bit; `Resampler` and `convert_into` still do as the C.
+- Documented: how to lose nothing with `Resampler` there (all input without `end_of_input`, then
+  empty calls with it). 0.1.2's advice, calls of at most 512 frames, can still lose one frame.
+
 ## 0.1.2 (2026-12-29)
 The output is unchanged, bit for bit.
 

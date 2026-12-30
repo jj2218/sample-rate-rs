@@ -58,10 +58,11 @@ a NaN ratio are errors; errors carry their detail (`code()` is the C's number). 
 converts a whole signal in one call.
 
 **Below a ratio of 1/192** the sinc converters can leave out the end of the signal, as the C
-does: when the input ends in a large call, up to 44 of the last output frames (measured) never
-come, though all input is reported used. Input passed in calls of at most 512 frames loses
-nothing; `convert` and `convert_into` pass it all at once. Zero-order hold and linear are not
-affected.
+does: when `end_of_input` comes with the last input, up to 142 of the last output frames
+(measured; half the filter) never come, though all input is reported used. `convert` gives the
+whole signal; with `Resampler`, pass all input without `end_of_input`, then empty calls with it.
+`convert_into` is the C's `src_simple`, its loss included. `CallbackResampler`, zero-order hold
+and linear are not affected.
 
 Needs Rust 1.88 or later. Bit-identical output is tested on
 Linux (x86-64, aarch64); the converters and the PCM helpers call no libm function (only exact

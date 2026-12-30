@@ -29,9 +29,14 @@ the source's and its output the same at -O0…-O3 and on aarch64: the port keeps
 - Below a ratio of 1/192 the C's sinc converters can leave out the end of the signal, and the
   port with them (`low_ratio_tail_is_cut_as_in_the_c`): the buffer holds three filter halves at
   1/256, so when the input ends in a large call the end padding is clipped and the last output
-  frames never come, all input reported used. Measured on 40 lengths per ratio and call size: at
-  most 44 frames, at 1/256 with calls of 16,384 frames or more; none at 1/192 and above, none
-  with calls of at most 512 frames; zero-order hold and linear are not affected.
+  frames never come, all input reported used. The whole input in one call loses up to about half
+  a filter: 142 frames measured (best; medium 45, fastest 19), at 1/256, on lengths up to five
+  filter halves (180,000 frames for best, whose peaks are near 73,000 and 110,000; shorter ones
+  show less); 2 at 1/193, none at 1/192 and above. On 24 lengths per converter, 1, 2, 3 and 8
+  channels and 7 ratios: calls of 512 still lose one frame at 1/256 and 1/255.3 (0.1.2's
+  documentation said 44 and none), calls of 256 or 64 none. All input without `end_of_input`, then empty calls with it: none lost,
+  every other bit equal. `convert` flushes so; `convert_into` stays the C's `src_simple`.
+  Zero-order hold, linear and the callback API (its end is an empty fill) are not affected.
 - libsamplerate's own tests (its 13 `make check` programs, ported: `tests/upstream`): green,
   their thresholds unchanged (SNR, bandwidth, output lengths, termination, reset, clone).
 - x86-64 and aarch64 (qemu); the tests run with overflow checks on.

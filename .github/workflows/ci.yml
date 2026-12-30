@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: extractions/setup-just@v4
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .cache
           key: downloads-${{ hashFiles('scripts/libsamplerate.sh', 'scripts/fetch.sh') }}

@@ -491,11 +491,48 @@ fn convert_and_output_frames_max() {
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&y), bits(&z));
     // a convert whose first call makes no output (sinc fastest at 1/256 fills its filter
-    // first: calls {4929, 0}, {71, 20}, {0, 0}): the loop goes on to the end of the input
+    // first: 4929 frames used, none made): the loop goes on to the end of the input
     if Resampler::new(ConverterType::SincFastest, 2).is_ok() {
         let x = signal(5000 * 2, 0.5, 0.0);
         let y = convert(&x, 256, 1, ConverterType::SincFastest, 2).unwrap();
         assert_eq!(y.len(), 20 * 2);
+    }
+}
+
+/// `convert` loses no frames below a ratio of 1/192, where one `process` call with the end of the
+/// input set does ([`Resampler::process`]): the stream fed in 64-frame calls, bit for bit.
+#[test]
+fn convert_gives_the_whole_signal_at_low_ratios() {
+    for conv in converters() {
+        for (ch, den, n) in [
+            (1usize, 256u32, 48_000usize),
+            (1, 256, 51_200),
+            (2, 256, 47_003),
+            (3, 255, 40_000),
+            (1, 230, 48_000),
+            (2, 192, 30_000),
+        ] {
+            let ctx = format!("{conv:?} {ch} ch 1/{den}, {n} frames");
+            let q = 1.0 / f64::from(den);
+            let x = signal(n * ch, 0.5, 0.0);
+            let y = convert(&x, den, 1, conv, ch).unwrap();
+            let mut r = Resampler::new(conv, ch).unwrap();
+            let (mut z, mut out, mut at) = (Vec::new(), vec![0f32; 64 * ch], 0);
+            loop {
+                let end = x.len().min(at + 64 * ch);
+                let p = r.process(&x[at..end], &mut out, q, end == x.len());
+                let p = p.unwrap();
+                at += p.input_frames_used * ch;
+                z.extend_from_slice(&out[..p.output_frames_gen * ch]);
+                if p.output_frames_gen == 0 && at == x.len() {
+                    break;
+                }
+            }
+            assert!(z.len() / ch >= n / den as usize, "{ctx}");
+            assert_eq!(y.len(), z.len(), "{ctx}");
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&y), bits(&z), "{ctx}");
+        }
     }
 }
 

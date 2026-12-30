@@ -613,8 +613,9 @@ impl Resampler {
     /// ended: [`reset`](Self::reset) before the next one.
     ///
     /// Below a ratio of 1/192 a sinc converter, as the C's, can leave out the last output frames
-    /// (up to 44 measured) when the input ends in a large call, though it reports all input used;
-    /// calls of at most 512 input frames lose nothing.
+    /// (up to 142 measured, half the filter) when `end_of_input` comes with the last input,
+    /// though it reports all input used. Nothing is lost when all input goes in without
+    /// `end_of_input` and an empty call with it follows, as [`convert`] does.
     ///
     /// # Errors
     ///
@@ -719,8 +720,8 @@ pub fn output_frames_max(input_frames: usize, ratio: f64) -> usize {
 
 /// Converts the whole interleaved `input`, `channels` channels at `from_rate`, to `to_rate`
 /// with `converter` (the argument order of [`convert_into`] and [`Resampler::new`]):
-/// [`Resampler::process`] until the stream's end is flushed, the input passed at once (below a
-/// ratio of 1/192 a sinc converter can then leave out the end: see there).
+/// [`Resampler::process`] until the stream's end is flushed. The whole signal at every ratio: the
+/// flush is a call of its own, so a sinc converter loses no frames below 1/192 (see there).
 ///
 /// ```
 /// # use sample_rate::{convert, ConverterType};
@@ -766,15 +767,18 @@ pub fn convert(
             }
             out.resize(out.len() + 1024 * channels, 0.0);
         }
+        // The end is flushed by empty calls: set with the last input, it can find the sinc
+        // converters' buffer too full for the end padding below a ratio of 1/192.
+        let end_of_input = used == frames;
         let p = rs.process(
             &input[used * channels..],
             &mut out[made * channels..],
             ratio,
-            true,
+            end_of_input,
         )?;
         used += p.input_frames_used;
         made += p.output_frames_gen;
-        if p.output_frames_gen == 0 && used == frames {
+        if end_of_input && p.output_frames_gen == 0 {
             break;
         }
     }

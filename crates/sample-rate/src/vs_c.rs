@@ -921,17 +921,23 @@ fn end_reads_the_guard() {
 }
 
 /// Below a ratio of 1/192 a large last call clips the end padding: the last frames never come
-/// though all input is used, on both sides. Small calls and higher ratios give the whole signal.
+/// though all input is used, on both sides (one frame still at 512 a call). The end set by an
+/// empty call of its own ([`convert`]'s way) and higher ratios give the whole signal.
 #[test]
 fn low_ratio_tail_is_cut_as_in_the_c() {
-    const FRAMES: usize = 48_000;
+    const FRAMES: usize = 51_200;
     for conv in [
         ConverterType::SincBestQuality,
         ConverterType::SincMediumQuality,
         ConverterType::SincFastest,
     ] {
-        for (den, call, cut) in [(256, FRAMES, true), (256, 512, false), (192, FRAMES, false)] {
-            let ctx = || format!("{conv:?} 1/{den}, calls of {call}");
+        for (den, call, apart, cut) in [
+            (256, FRAMES, false, true),
+            (256, 512, false, true),
+            (256, FRAMES, true, false),
+            (192, FRAMES, false, false),
+        ] {
+            let ctx = || format!("{conv:?} 1/{den}, calls of {call}, end apart: {apart}");
             let ratio = 1.0 / f64::from(den);
             let mut r = Rng::new(36);
             let mut rs = Resampler::new(conv, 1).unwrap();
@@ -939,10 +945,11 @@ fn low_ratio_tail_is_cut_as_in_the_c() {
             let (mut left, mut total) = (FRAMES, 0);
             loop {
                 let n = left.min(call);
-                let p = process_both(&mut rs, &mut c, &mut r, n, 512, ratio, n == left, &ctx);
+                let end = if apart { left == 0 } else { n == left };
+                let p = process_both(&mut rs, &mut c, &mut r, n, 512, ratio, end, &ctx);
                 left -= p.input_frames_used;
                 total += p.output_frames_gen;
-                if left == 0 && p.output_frames_gen == 0 {
+                if end && left == 0 && p.output_frames_gen == 0 {
                     break;
                 }
             }
