@@ -1,9 +1,15 @@
 # sample-rate
 
-Sample rate conversion in pure Rust: a port of libsamplerate 0.2.2 (Secret Rabbit Code) whose
-output is bit for bit the C's: its three band-limited sinc converters, zero-order hold and
-linear, any channel count, ratios 1/256 to 256, varispeed. (Not the `samplerate` crate, which
-binds the C library.)
+Audio sample rate conversion (resampling) in pure Rust: a port of libsamplerate 0.2.2 (Secret Rabbit
+Code) whose output is bit for bit the C's. Three band-limited sinc resamplers, linear and zero-order
+hold; any channel count, any ratio from 1/256 to 256, changed while streaming (varispeed). Faster
+than the C on x86-64, no dependencies.
+
+**Use it** instead of the `samplerate` crate (bindings to the C library), for the output of
+libsamplerate or Python's `samplerate`, for one-call conversion with `convert`, for short clips, or
+for a ratio that changes. **Look at [`rubato`](https://crates.io/crates/rubato)** for long signals at a
+fixed ratio where CPU time matters (its FFT resampler needs 5 to 11 times fewer instructions than
+the medium and best converters here, 44.1 to 48 kHz stereo) or for `f64` samples.
 
 ## Example
 ```rust
@@ -28,6 +34,25 @@ fn main() -> Result<(), sample_rate::Error> {
 }
 ```
 
+## Good to know
+- **Length:** `convert` returns what libsamplerate gives, which can be a frame more or less than
+  `input × to / from` rounded up. For exactly that many (an Opus frame, a fixed block):
+  `out.resize((frames * to).div_ceil(from) * channels, 0.0)`.
+- **Delay:** the sinc converters' output is aligned with the input. Linear and zero-order hold lag
+  one input frame. In a stream, a sinc converter first takes in 145 (best), 48 (medium) or 21
+  (fastest) frames before any comes out at a ratio of 1 or more, below it as many divided by the
+  ratio.
+- **Changing ratio:** the ratio moves over the whole of `output`, not over the frames written: see
+  `Resampler::process`.
+- **Equal rates** still filter: skip the conversion.
+
+**From the `samplerate` crate** (its build of libsamplerate fails under CMake 4: "Compatibility
+with CMake < 3.5 has been removed"): `convert(from, to, channels, type, input)` becomes
+`convert(input, from, to, type, channels)`, with the `resize` above for the same length;
+`Samplerate::process` becomes `Resampler::process` with an output buffer of `output_frames_max`
+frames, `process_last` the same with `end_of_input`, then again with empty input until no output
+comes. The sinc and zero-order-hold samples are the same.
+
 ## Results
 Measured, with the recipe that reproduces each number, in
 [`docs/RESULTS.md`](https://github.com/jj2218/sample-rate-rs/blob/main/docs/RESULTS.md).
@@ -43,19 +68,19 @@ Measured, with the recipe that reproduces each number, in
   falls): see the results page.
 - **Faster than libsamplerate** as distributions build it (`-O2`): 1.5–4.6× per converter
   and channel count (1, 2, 4, 6, 8), 44.1 to 48 kHz on x86-64 with AVX2 (picked at run
-  time); 1.2–4.1× vs its fastest build (`-O3 -march=x86-64-v3`). Without AVX2 (1 and 2 channels):
-  1.03–1.71× vs `-O2` (in cycles).
+  time); 1.2–4.1× vs its fastest build (`-O3 -march=x86-64-v3`). Without AVX2 (1 and 2
+  channels) it is faster too.
 
 ## Scope
-libsamplerate's full, simple (`convert_into`) and callback APIs, clone, reset, set_ratio, and
-its 16- and 32-bit PCM conversions; each sinc converter's table behind a cargo feature (all on
-by default). On a CPU with AVX2, the first converter of each sinc type in a process builds a
-polyphase copy of its table, kept for the process (best quality: ~4 ms, 1.36 MB; `process`
-itself never allocates). The C's errors for null pointers, overlapping buffers and the wrong
-mode cannot occur. Where the C misbehaves, the port differs: the six defects on the results page are
-absent, and input that is not whole frames, input after the end of a stream (until `reset`) and
-a NaN ratio are errors; errors carry their detail (`code()` is the C's number). `convert`
-converts a whole signal in one call.
+libsamplerate's full, simple (`convert_into`) and callback APIs, clone, reset, set_ratio, and its
+16- and 32-bit PCM conversions; each sinc converter's table behind a cargo feature (all on by
+default). The first converter of each sinc type in a process builds a polyphase copy of its table,
+kept for the process (best quality: ~4 ms, 1.36 MB; `process` itself never allocates; `convert` and
+`convert_into` to a lower rate do without it). The C's errors for null pointers, overlapping buffers
+and the wrong mode cannot occur. Where the C misbehaves, the port differs: the six defects on the
+results page are absent, and input that is not whole frames, input after the end of a stream (until
+`reset`) and a NaN ratio are errors; errors carry their detail (`code()` is the C's number).
+`convert` converts a whole signal in one call.
 
 **Below a ratio of 1/192** the sinc converters can leave out the end of the signal, as the C
 does: when `end_of_input` comes with the last input, up to 142 of the last output frames
@@ -66,8 +91,8 @@ and linear are not affected.
 
 Needs Rust 1.88 or later. Bit-identical output is tested on
 Linux (x86-64, aarch64); the converters and the PCM helpers call no libm function (only exact
-rounding), so the output does not depend on the platform's libm. 32-bit x86 needs SSE2 (x87
-floats are refused at compile time).
+rounding), so the output does not depend on the platform's libm. Builds for
+`wasm32-unknown-unknown`. 32-bit x86 needs SSE2 (x87 floats are refused at compile time).
 No dependencies; the only `unsafe` is `src/simd.rs` (the runtime AVX2 dispatch and its two
 tap kernels, gather and polyphase; the portable code is their contract, all tested against the
 C).

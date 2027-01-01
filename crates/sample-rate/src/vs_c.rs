@@ -37,7 +37,7 @@ fn c_new(conv: ConverterType, ch: usize) -> C {
 }
 
 /// Asserts the port's state equals the C's, field by field and bit for bit.
-fn check(rs: &State, c: &C, saved_frames: i64, ctx: &dyn Fn() -> String) {
+fn check(rs: &Resampler, c: &C, saved_frames: usize, ctx: &dyn Fn() -> String) {
     let cr = c.raw();
     let eq = |what: &str, a: u64, b: u64| assert_eq!(a, b, "{what}: {}", ctx());
     eq(
@@ -50,7 +50,6 @@ fn check(rs: &State, c: &C, saved_frames: i64, ctx: &dyn Fn() -> String) {
         rs.c.last_position.to_bits(),
         cr.last_position.to_bits(),
     );
-    eq("error", rs.c.error as u64, cr.error as u64);
     eq("channels", rs.c.channels as u64, cr.channels as u64);
     eq("saved_frames", saved_frames as u64, cr.saved_frames as u64);
     let ch = rs.c.channels as usize;
@@ -64,10 +63,6 @@ fn check(rs: &State, c: &C, saved_frames: i64, ctx: &dyn Fn() -> String) {
             };
             eq("magic", magic as u64, q.magic_marker as u64);
             eq("dirty", p.dirty as u64, q.dirty as u64);
-            eq("in_count", p.in_count as u64, q.in_count as u64);
-            eq("in_used", p.in_used as u64, q.in_used as u64);
-            eq("out_count", p.out_count as u64, q.out_count as u64);
-            eq("out_gen", p.out_gen as u64, q.out_gen as u64);
             // SAFETY: last_value holds `channels` floats.
             let lv = unsafe { std::slice::from_raw_parts(q.last_value, ch) };
             assert_eq!(bits(&p.last_value), bits(lv), "last_value: {}", ctx());
@@ -80,22 +75,12 @@ fn check(rs: &State, c: &C, saved_frames: i64, ctx: &dyn Fn() -> String) {
                 raw::SINC_MAGIC_MARKER as u64,
                 q.sinc_magic_marker as u64,
             );
-            eq("in_count", f.in_count as u64, q.in_count as u64);
-            eq("in_used", f.in_used as u64, q.in_used as u64);
-            eq("out_count", f.out_count as u64, q.out_count as u64);
-            eq("out_gen", f.out_gen as u64, q.out_gen as u64);
             eq(
                 "coeff_half_len",
                 f.coeff_half_len as u64,
                 q.coeff_half_len as u64,
             );
             eq("index_inc", f.index_inc as u64, q.index_inc as u64);
-            eq("src_ratio", f.src_ratio.to_bits(), q.src_ratio.to_bits());
-            eq(
-                "input_index",
-                f.input_index.to_bits(),
-                q.input_index.to_bits(),
-            );
             eq("b_current", f.b_current as u64, q.b_current as u64);
             eq("b_end", f.b_end as u64, q.b_end as u64);
             eq("b_real_end", f.b_real_end as u64, q.b_real_end as u64);
@@ -191,7 +176,7 @@ fn garbage(r: &mut Rng, n: usize) -> Vec<f32> {
 
 /// The previous frame the linear converter means (see the module doc) for a call on `input`:
 /// its `last_value`, which a reset converter first sets to the input's first frame.
-fn guard(rs: &State, r: &mut Rng, input: &[f32]) -> Vec<f32> {
+fn guard(rs: &Resampler, r: &mut Rng, input: &[f32]) -> Vec<f32> {
     let ch = rs.c.channels as usize;
     match &rs.kind {
         Kind::Linear(p) | Kind::Zoh(p) if !p.dirty && input.len() >= ch => input[..ch].to_vec(),
@@ -216,19 +201,6 @@ fn first_difference(a: &[f32], b: &[f32]) -> Option<usize> {
     (0..a.len()).find(|&i| key(a[i]) != key(b[i]))
 }
 
-/// Both back to a new converter's state, where the port went on alone (a path the C can't
-/// take); the per-call counters (which reset keeps) hold the C's last call: synced.
-fn restart(rs: &mut State, c: &mut C) {
-    rs.reset();
-    c.reset();
-    if let Kind::Sinc(f) = &mut rs.kind {
-        // SAFETY: a sinc state's private data is SINC_FILTER.
-        let q = unsafe { &*c.raw().private_data.cast::<raw::SincFilter>() };
-        (f.in_count, f.in_used, f.out_count, f.out_gen) =
-            (q.in_count, q.in_used, q.out_count, q.out_gen);
-    }
-}
-
 /// One `process` call on both, compared. Where the port's end move starts before its buffer
 /// (`Hit::SincBeforeBuffer`: the C reads before its heap buffer, undefined), the C is not called
 /// and both restart. After the end of the stream, input is refused ([`Error::Ended`], the C
@@ -246,7 +218,7 @@ fn process_both(
 ) -> Processed {
     let ch = rs.channels();
     let mut n = n;
-    if rs.state.c.ended && n > 0 && is_valid_ratio(ratio) {
+    if rs.c.ended && n > 0 && is_valid_ratio(ratio) {
         let x = input(r, n * ch);
         let refused = rs.process(&x, &mut [0.0; 8], ratio, eoi);
         assert_eq!(refused, Err(Error::Ended), "input after the end: {}", ctx());
@@ -255,14 +227,15 @@ fn process_both(
     // The C's input after a guard frame; an output tail the frame count ignores.
     let tail = (r.u64() % ch as u64) as usize;
     let x = input(r, n * ch);
-    let mut cin = guard(&rs.state, r, &x);
+    let mut cin = guard(rs, r, &x);
     cin.extend(x);
     let mut out = garbage(r, m * ch + tail + 3);
     let mut cout = out.clone();
     let before = hits()[Hit::SincBeforeBuffer];
     let got = rs.process(&cin[ch..], &mut out[..m * ch + tail], ratio, eoi);
     if hits()[Hit::SincBeforeBuffer] > before {
-        restart(&mut rs.state, c);
+        rs.reset();
+        c.reset();
         return got.unwrap_or_default();
     }
     // (the guard frame before the input: `at` 1)
@@ -287,9 +260,10 @@ fn process_both(
             ctx()
         );
     }
-    check(&rs.state, c, 0, ctx);
-    if rs.state.c.ended && m > 0 && got.is_ok_and(|p| p.output_frames_gen == 0) {
-        restart(&mut rs.state, c); // the stream flushed: the next one
+    check(rs, c, 0, ctx);
+    if rs.c.ended && m > 0 && got.is_ok_and(|p| p.output_frames_gen == 0) {
+        rs.reset();
+        c.reset(); // the stream flushed: the next one
     }
     got.unwrap_or_default()
 }
@@ -299,7 +273,7 @@ fn process_run(conv: ConverterType, ch: usize, seed: u64, calls: usize) {
     let mut r = Rng::new(seed);
     let mut rs = Resampler::new(conv, ch).unwrap();
     let mut c = c_new(conv, ch);
-    check(&rs.state, &c, 0, &|| format!("{conv:?} {ch} ch: new"));
+    check(&rs, &c, 0, &|| format!("{conv:?} {ch} ch: new"));
     let mut ratio = pick_ratio(&mut r);
     for call in 0..calls {
         let ctx = || format!("{conv:?} {ch} ch seed {seed} call {call}");
@@ -368,7 +342,6 @@ fn linear_and_zoh_process() {
     let h = hits();
     for (i, what) in [
         (Hit::InterpLastValue, "last_value"),
-        (Hit::InterpFirstBreak, "first break"),
         (Hit::InterpPastInput, "past input"),
         (Hit::InterpRamp, "ramp"),
         (Hit::InterpNoInput, "no input"),
@@ -411,6 +384,10 @@ fn sinc_process() {
         assert!(h[i] > 0, "sinc path {what} never reached: {h:?}");
     }
     assert!(
+        h[Hit::PolyBlocks] > 0,
+        "the polyphase kernel never ran: {h:?}"
+    );
+    assert!(
         h[Hit::SincBeforeBuffer] > 0,
         "a fall onto 1/256 before the buffer never reached: {h:?}"
     );
@@ -419,7 +396,6 @@ fn sinc_process() {
     if std::arch::is_x86_feature_detected!("avx2") {
         for (i, what) in [
             (Hit::Avx2Blocks, "AVX2"),
-            (Hit::PolyBlocks, "polyphase"),
             (Hit::LanesBlocks, "4/6-channel lanes"),
         ] {
             assert!(h[i] > 0, "the {what} kernel never ran: {h:?}");
@@ -535,8 +511,8 @@ fn callback_run(conv: ConverterType, ch: usize, seed: u64, calls: usize, fixed: 
             // Data after the callback's end (a read after the end without a reset): the port
             // refuses it, the C takes it on linear/ZOH and loops forever on sinc: restart both.
             ENDED_READS.with(|e| e.set(e.get() + 1));
-            restart(&mut rs.state, &mut c);
-            (rs.saved_at, rs.saved_frames) = (0, 0);
+            rs.reset();
+            c.reset();
             script().last = None;
             script().k = k.get();
             continue;
@@ -553,7 +529,7 @@ fn callback_run(conv: ConverterType, ch: usize, seed: u64, calls: usize, fixed: 
             panic!("output differs first at {i}: {}", ctx());
         }
         assert_eq!(k.get(), script().k, "callback calls: {}", ctx());
-        check(&rs.state, &c, rs.saved_frames, &ctx);
+        check(&rs.resampler, &c, (rs.buf.len() - rs.used) / ch, &ctx);
     }
     drop(c);
     // SAFETY: from `into_raw` above; the state that used it is gone.
@@ -824,7 +800,7 @@ fn c_linear_reads_before_its_input() {
     let mut out = [0f32; 8];
     let _ = rs.process(&[0.25, 0.5], &mut out, 0.75, false).unwrap();
     assert_eq!(c.process(&[0.25, 0.5], 0, &mut [0f32; 8], 0.75, false).0, 0);
-    assert!(rs.state.c.last_position < 1.0);
+    assert!(rs.c.last_position < 1.0);
     let via = |g: f32| {
         let mut c2 = c.try_clone().unwrap();
         let mut o = [0f32; 4];
@@ -1051,7 +1027,7 @@ fn buffer_end_edges() {
     for conv in [ConverterType::SincFastest, ConverterType::SincMediumQuality] {
         for ch in [1usize, 2, 4] {
             let probe = Resampler::new(conv, ch).unwrap();
-            let Kind::Sinc(f) = &probe.state.kind else {
+            let Kind::Sinc(f) = &probe.kind else {
                 unreachable!()
             };
             let (b_len, inc, half_len) = (f.b_len as usize, f.index_inc, f.coeff_half_len);
@@ -1097,7 +1073,7 @@ fn end_paths_per_layout() {
                     "{conv:?} {ch} ch: paths {paths:?} seen {seen:?}"
                 );
                 let mut rs = Resampler::new(conv, ch).unwrap();
-                let Kind::Sinc(f) = &rs.state.kind else {
+                let Kind::Sinc(f) = &rs.kind else {
                     unreachable!()
                 };
                 let (b_len, inc, half_len) = (f.b_len as usize, f.index_inc, f.coeff_half_len);

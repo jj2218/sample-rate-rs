@@ -10,6 +10,11 @@ use sample_rate::{
     float_to_int, float_to_short, int_to_float, output_frames_max, short_to_float,
 };
 
+#[path = "../src/testutil.rs"]
+#[allow(dead_code)] // a part of it
+mod testutil;
+use testutil::Rng;
+
 /// The converters compiled in (a sinc converter is a feature).
 fn converters() -> impl Iterator<Item = ConverterType> {
     ConverterType::ALL
@@ -17,19 +22,13 @@ fn converters() -> impl Iterator<Item = ConverterType> {
         .filter(|&c| Resampler::new(c, 1).is_ok())
 }
 
-/// `n` samples of xorshift noise at `amp`, every 37th replaced by `spike`.
+/// `n` samples of noise at `amp`, every 37th replaced by `spike`.
 fn signal(n: usize, amp: f32, spike: f32) -> Vec<f32> {
-    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut r = Rng::new(1);
     (0..n)
         .map(|j| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            if j % 37 == 36 {
-                spike
-            } else {
-                amp * ((s >> 40) as f32 / (1 << 23) as f32 - 1.0)
-            }
+            let noise = r.unit();
+            if j % 37 == 36 { spike } else { amp * noise }
         })
         .collect()
 }
@@ -416,26 +415,20 @@ fn input_after_the_end_is_ended() {
 /// whole stream stays within that bound (lengths 0…, ratios across the range).
 #[test]
 fn convert_and_output_frames_max() {
-    let mut s = 0x2545_f491_4f6c_dd1du64;
-    let mut rnd = move || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    };
+    let mut g = Rng::new(2);
     for conv in converters() {
         for ch in [1usize, 2, 3] {
             for t in 0..24u64 {
                 let n = if t < 8 {
                     t as usize
                 } else {
-                    (rnd() % 2000) as usize
+                    (g.u64() % 2000) as usize
                 };
                 let (from, to) = match t % 4 {
                     0 => (44100, 48000),
-                    1 => (256 * 1000, 1000 + (rnd() % 100) as u32),
-                    2 => (1000, 255_000 + (rnd() % 1000) as u32),
-                    _ => (1 + (rnd() % 96000) as u32, 1 + (rnd() % 96000) as u32),
+                    1 => (256 * 1000, 1000 + (g.u64() % 100) as u32),
+                    2 => (1000, 255_000 + (g.u64() % 1000) as u32),
+                    _ => (1 + (g.u64() % 96000) as u32, 1 + (g.u64() % 96000) as u32),
                 };
                 let q = f64::from(to) / f64::from(from);
                 // upsampling far: a short input (packagers' unoptimised `cargo test`)

@@ -83,8 +83,9 @@ run time). "deb": libsamplerate built with Debian's flags (`-O2`, what distribut
 
 Measured 2026-12-05 (0.1.1) on an i7-12700H in power saving (absolute times vary between
 sessions, up to ~2× the 2026-11-22 run's; ratios within ±0.3 over the runs). Upsampling, the sinc converters use
-polyphase rows (each converter type's table reordered once per process when its first converter
-is created on an AVX2 machine: best +1.36 MB, medium +90 KB, fastest +10 KB). Zero-order hold
+polyphase rows (each converter type's table reordered once per process, by its first
+`Resampler::new` or first conversion at a ratio of 1 or more: best +1.36 MB, medium +90 KB,
+fastest +10 KB). Zero-order hold
 and linear run fixed 4/6/8-channel layouts that LLVM vectorises (linear 6 channels 1.38× its
 previous time, interleaved A/B); so do the sinc converters at 8 channels since 0.1.1 (best
 1.57×, medium 1.84× their 0.1.0 time; 0.95–1.03× → 1.54–3.12× vs v3). Downsampling (`BENCH_RATIO=0.91875`, medians
@@ -92,7 +93,8 @@ of 3 runs, noisier): the sinc converters at 1–6 channels 1.59–2.79× vs deb,
 at 8 channels 2.57–2.79× vs deb, 1.54–1.67× vs v3 (0.1.1; 0.1.0: 0.95–0.97×); zero-order hold and linear 1.07–1.88× vs deb,
 1.18–2.23× vs v3. Without AVX2 (the portable build: `--cfg portable`, cycles, 2026-11-21, 1
 and 2 channels): the sinc converters 1.03–1.11× vs deb, zero-order hold and linear 1.31–1.71×.
-aarch64: no lane kernel yet, unmeasured.
+That was before the portable polyphase kernel, which needs 0.40–0.71× the instructions at ratios
+of 1 and more. aarch64: unmeasured.
 
 ## Defects found in the C (libsamplerate 0.2.2; each absent in the Rust port)
 Each: **the defect**: its effect. Found: how. Rust: how the port avoids it.

@@ -3,6 +3,17 @@
 One section per release, newest first. The release commit in the repository carries the
 section of each crate it releases.
 
+## 0.1.4 (2027-01-01)
+The output is unchanged, bit for bit.
+
+Changed
+- Without AVX2 (older x86-64, aarch64) the sinc converters need up to 2.5× fewer instructions at
+  ratios of 1 and more; every target now builds the polyphase table (best quality: 1.36 MB, ~4 ms,
+  once per process). With AVX2 about as before. `convert` and `convert_into` to a lower rate no
+  longer build it.
+- README and documentation: `rubato` or this crate, coming from `samplerate`, exact lengths, delay,
+  and how the ratio moves over the whole output buffer when it changes.
+
 ## 0.1.3 (2026-12-30)
 Fixed
 - `convert` gives the whole signal below a ratio of 1/192 too: with a sinc converter the end of

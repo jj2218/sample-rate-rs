@@ -1,8 +1,8 @@
 [package]
 name = "sample-rate"
-version = "0.1.3"
-description = "Pure-Rust port of libsamplerate (Secret Rabbit Code): sinc, zero-order-hold and linear sample rate converters, bit-exact with the C"
-keywords = ["resampler", "sample-rate", "libsamplerate", "resampling", "audio"]
+version = "0.1.4"
+description = "Audio sample rate conversion (resampling) in pure Rust: a port of libsamplerate (Secret Rabbit Code), bit-exact with the C; sinc, linear and zero-order-hold converters"
+keywords = ["resampler", "samplerate", "libsamplerate", "audio-resampling", "sinc"]
 categories = ["multimedia::audio", "algorithms"]
 readme = "README.md"
 # The spike test and the benches need the C oracle (a dev-only path crate): not packaged; the

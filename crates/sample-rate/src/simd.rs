@@ -4,8 +4,9 @@
 //! Each sinc layout's process loop (`sinc::vari_process`) has a portable copy and an AVX2 copy
 //! of the same source (`#[target_feature(enable = "avx2")]`), picked per call from
 //! `is_x86_feature_detected!` (std caches the answer). Two vector tap kernels: [`Avx2`] (any
-//! ratio) and [`Poly`] (ratio >= 1, the [`Polyphase`] table); both cover layouts 1, 2, 4 and 6,
-//! while 8 channels and any count run the scalar loop in the AVX2 copy. Each computes four
+//! ratio) and [`Avx2Poly`] (ratio >= 1, the [`Polyphase`] table); both cover layouts 1, 2, 4 and 6.
+//! In the AVX2 copy 8 channels run the safe [`Poly`] (ratio >= 1) or the scalar loop, any other
+//! count the scalar loop. Each vector kernel computes four
 //! taps' products per vector, exactly as the C computes each (the
 //! f32 coefficient difference, the f64 interpolation and product: separate multiplies and adds,
 //! no FMA), and adds them to each half's sum one at a time in the C's order: the lanes hold the
@@ -13,9 +14,9 @@
 //! the dispatch out (`just test` runs both paths); the portable copy is the contract.
 #![allow(unsafe_code)] // the approved scope: the #[target_feature] copies and the AVX2 kernel
 
-use crate::sinc::{Filter, Portable, vari_process};
+use crate::sinc::{Filter, Poly, Polyphase, Portable, vari_process};
 #[cfg(all(target_arch = "x86_64", not(portable)))]
-use crate::sinc::{Kernel, Polyphase, SHIFT_BITS, fp_to_double};
+use crate::sinc::{Kernel, SHIFT_BITS, fp_to_double};
 use crate::{Common, Data, Error};
 
 /// `sinc_mono_vari_process` … `sinc_multichan_vari_process`: [`crate::sinc::vari_process`],
@@ -43,6 +44,10 @@ fn dispatch<const CH: usize>(
     filter: &mut Filter,
     data: &mut Data<'_>,
 ) -> Result<(), Error> {
+    // Ratio >= 1 at both ends of the call (a ramp's lie between them): every increment is the
+    // filter's whole one, the polyphase kernels' case (they check, per frame).
+    let poly = (CH != 0 && st.last_ratio >= 1.0 && data.src_ratio >= 1.0)
+        .then(|| Poly(Polyphase::of(filter)));
     #[cfg(all(target_arch = "x86_64", not(portable)))]
     if let Some(k) = Avx2::detect() {
         #[target_feature(enable = "avx2")]
@@ -54,25 +59,18 @@ fn dispatch<const CH: usize>(
         ) -> Result<(), Error> {
             vari_process::<CH, K>(st, filter, data, k)
         }
-        // Ratio >= 1 at both ends of the call (a ramp's lie between them): every increment is
-        // the filter's whole one, the polyphase kernel's case (it checks, per frame).
-        if CH != 0 && st.last_ratio >= 1.0 && data.src_ratio >= 1.0 {
-            let k = Poly(k, Polyphase::of(filter));
-            // SAFETY: `avx2_copy` only requires AVX2, which `Avx2::detect` just confirmed.
-            return unsafe { avx2_copy::<CH, Poly>(st, filter, data, k) };
-        }
-        // SAFETY: as above.
-        return unsafe { avx2_copy::<CH, Avx2>(st, filter, data, k) };
+        // SAFETY: `avx2_copy` only requires AVX2, which `Avx2::detect` just confirmed.
+        return unsafe {
+            match poly {
+                Some(poly) if CH == 8 => avx2_copy::<CH, _>(st, filter, data, poly),
+                Some(poly) => avx2_copy::<CH, _>(st, filter, data, Avx2Poly(k, poly.0)),
+                None => avx2_copy::<CH, _>(st, filter, data, k),
+            }
+        };
     }
-    vari_process::<CH, Portable>(st, filter, data, Portable)
-}
-
-/// Builds `filter`'s [`Polyphase`] table where the AVX2 kernels will use it (a new converter:
-/// `process` then never allocates).
-pub(crate) fn prepare(_filter: &Filter) {
-    #[cfg(all(target_arch = "x86_64", not(portable)))]
-    if Avx2::detect().is_some() {
-        Polyphase::of(_filter);
+    match poly {
+        Some(k) => vari_process::<CH, _>(st, filter, data, k),
+        None => vari_process::<CH, _>(st, filter, data, Portable),
     }
 }
 
@@ -106,31 +104,12 @@ impl Kernel for Avx2 {
         right: &mut [f64],
     ) -> usize {
         let blocks = m / 4;
-        // A shortcut (the kernels below do no block either): skips their setup.
-        if blocks == 0 {
-            return 0;
+        if blocks == 0 || !matches!(CH, 1 | 2 | 4 | 6) {
+            return 0; // the scalar loop's
         }
-        match CH {
-            1 => {
-                // SAFETY: `self` proves AVX2; `taps1` checks its own bounds.
-                let (l, r) = unsafe {
-                    avx2::taps1(coeffs, lx, rx, blocks, fl, fr, increment, left[0], right[0])
-                };
-                (left[0], right[0]) = (l, r);
-            }
-            2 => {
-                let lr = [left[0], left[1], right[0], right[1]];
-                // SAFETY: `self` proves AVX2; `taps2` checks its own bounds.
-                let s = unsafe { avx2::taps2(coeffs, lx, rx, blocks, fl, fr, increment, lr) };
-                (left[0], left[1], right[0], right[1]) = (s[0], s[1], s[2], s[3]);
-            }
-            4 | 6 => {
-                // SAFETY: `self` proves AVX2; `taps_lanes` checks its own bounds.
-                unsafe {
-                    avx2::taps_lanes::<CH>(coeffs, lx, rx, blocks, fl, fr, increment, left, right);
-                }
-            }
-            _ => return 0,
+        // SAFETY: `self` proves AVX2; `gathered` checks its own bounds.
+        unsafe {
+            avx2::gathered::<CH>(coeffs, lx, rx, blocks, fl, fr, increment, left, right);
         }
         crate::hit(crate::Hit::Avx2Blocks);
         4 * blocks
@@ -138,19 +117,17 @@ impl Kernel for Avx2 {
 }
 
 /// The polyphase kernel ([`Polyphase`]): a half's coefficients are consecutive floats, loaded
-/// four at a time, one fraction per half. At an increment with a fraction it is the [`Avx2`]
-/// kernel: unreachable from the dispatch (a ratio >= 1 at both ends of a call keeps every
-/// increment whole; 24k random calls, no hit), kept as a safe fallback.
+/// four at a time, one fraction per half.
 #[cfg(all(target_arch = "x86_64", not(portable)))]
 #[derive(Clone, Copy)]
-pub(crate) struct Poly(Avx2, &'static Polyphase);
+struct Avx2Poly(Avx2, &'static Polyphase);
 
 #[cfg(all(target_arch = "x86_64", not(portable)))]
-impl Kernel for Poly {
+impl Kernel for Avx2Poly {
     #[inline(always)]
     fn taps<const CH: usize>(
         self,
-        coeffs: &[f32],
+        _: &[f32],
         lx: &[f32],
         rx: &[f32],
         m: usize,
@@ -160,35 +137,23 @@ impl Kernel for Poly {
         left: &mut [f64],
         right: &mut [f64],
     ) -> usize {
-        let Self(avx2, t) = self;
+        let t = self.1;
         let blocks = m / 4;
-        // no kernel for other layouts (8 channels: the scalar loop): skip the table lookups
-        if blocks == 0 || !matches!(CH, 1 | 2 | 4 | 6) {
+        // The scalar loop does the rest: layouts without a kernel, and an increment with a
+        // fraction (none here: the ratio is >= 1).
+        if blocks == 0
+            || !matches!(CH, 1 | 2 | 4 | 6)
+            || increment as usize != t.increment << SHIFT_BITS
+        {
             return 0;
-        }
-        if increment as usize != t.increment << SHIFT_BITS {
-            return avx2.taps::<CH>(coeffs, lx, rx, m, fl, fr, increment, left, right);
         }
         let n = 4 * blocks;
         // the taps' coefficient pairs (`Polyphase::taps` checks they are the filter's) and each
         // half's fraction
         let (l, r) = (t.taps(fl, n), t.taps(fr, n));
         let (fl, fr) = ((l.0, l.1, fp_to_double(fl)), (r.0, r.1, fp_to_double(fr)));
-        // SAFETY: `avx2` proves AVX2; the kernels check their own bounds.
-        unsafe {
-            match CH {
-                1 => {
-                    (left[0], right[0]) = avx2::poly1(fl, fr, lx, rx, blocks, left[0], right[0]);
-                }
-                2 => {
-                    let lr = [left[0], left[1], right[0], right[1]];
-                    let s = avx2::poly2(fl, fr, lx, rx, blocks, lr);
-                    (left[0], left[1], right[0], right[1]) = (s[0], s[1], s[2], s[3]);
-                }
-                4 | 6 => avx2::poly_lanes::<CH>(fl, fr, lx, rx, blocks, left, right),
-                _ => return 0,
-            }
-        }
+        // SAFETY: `self.0` proves AVX2; `polyphase` checks its own bounds.
+        unsafe { avx2::polyphase::<CH>(fl, fr, lx, rx, blocks, left, right) };
         crate::hit(crate::Hit::PolyBlocks);
         n
     }
@@ -577,54 +542,35 @@ mod avx2 {
         }
     }
 
-    /// Mono, the gather source: `blocks` × 4 taps of each half from filter indices `fl`, `fr`.
+    /// `blocks` × 4 taps of both halves added to `left` and `right` (`CH` each), the
+    /// coefficients from `cl` and `cr`: the layout's sum.
     #[target_feature(enable = "avx2")]
-    // inlined into each kernel's per-frame loop (each entry has two callers, Poly's fallback the
-    // second: out of line it was a call per frame, +3% instructions at ratio < 1)
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn taps1(
-        coeffs: &[f32],
+    fn sum<const CH: usize>(
+        cl: impl FnMut() -> __m256d,
+        cr: impl FnMut() -> __m256d,
         lx: &[f32],
         rx: &[f32],
         blocks: usize,
-        fl: i32,
-        fr: i32,
-        increment: i32,
-        left: f64,
-        right: f64,
-    ) -> (f64, f64) {
-        check(coeffs, lx, rx, 1, blocks, fl, fr, increment);
-        // SAFETY: `check` over `blocks` blocks; `sum1` calls each source `blocks` times.
-        let (cl, cr) = unsafe { (gather(coeffs, fl, increment), gather(coeffs, fr, increment)) };
-        sum1(cl, cr, lx, rx, blocks, left, right)
+        left: &mut [f64],
+        right: &mut [f64],
+    ) {
+        match CH {
+            1 => (left[0], right[0]) = sum1(cl, cr, lx, rx, blocks, left[0], right[0]),
+            2 => {
+                let lr = [left[0], left[1], right[0], right[1]];
+                let s = sum2(cl, cr, lx, rx, blocks, lr);
+                (left[0], left[1], right[0], right[1]) = (s[0], s[1], s[2], s[3]);
+            }
+            _ => sum_lanes::<CH>(cl, cr, lx, rx, blocks, left, right),
+        }
     }
 
-    /// Stereo, the gather source.
+    /// The gather kernel: `blocks` × 4 taps of each half from filter indices `fl`, `fr`.
     #[target_feature(enable = "avx2")]
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn taps2(
-        coeffs: &[f32],
-        lx: &[f32],
-        rx: &[f32],
-        blocks: usize,
-        fl: i32,
-        fr: i32,
-        increment: i32,
-        lr: [f64; 4],
-    ) -> [f64; 4] {
-        check(coeffs, lx, rx, 2, blocks, fl, fr, increment);
-        // SAFETY: as in `taps1` (`sum2`).
-        let (cl, cr) = unsafe { (gather(coeffs, fl, increment), gather(coeffs, fr, increment)) };
-        sum2(cl, cr, lx, rx, blocks, lr)
-    }
-
-    /// 4 or 6 channels, the gather source.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn taps_lanes<const CH: usize>(
+    pub(super) fn gathered<const CH: usize>(
         coeffs: &[f32],
         lx: &[f32],
         rx: &[f32],
@@ -636,50 +582,15 @@ mod avx2 {
         right: &mut [f64],
     ) {
         check(coeffs, lx, rx, CH, blocks, fl, fr, increment);
-        // SAFETY: as in `taps1` (`sum_lanes`).
+        // SAFETY: `check` over `blocks` blocks; each sum calls each source `blocks` times.
         let (cl, cr) = unsafe { (gather(coeffs, fl, increment), gather(coeffs, fr, increment)) };
-        sum_lanes::<CH>(cl, cr, lx, rx, blocks, left, right);
+        sum::<CH>(cl, cr, lx, rx, blocks, left, right);
     }
 
-    /// Mono, the polyphase source (each half's rows `4 * blocks` long).
+    /// The polyphase kernel (each half's rows `4 * blocks` long).
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(super) fn poly1(
-        l: Rows<'_>,
-        r: Rows<'_>,
-        lx: &[f32],
-        rx: &[f32],
-        blocks: usize,
-        left: f64,
-        right: f64,
-    ) -> (f64, f64) {
-        check_rows(&l, &r, blocks);
-        // SAFETY: `check_rows`; the sum calls each source `blocks` times.
-        let (cl, cr) = unsafe { (rows(l), rows(r)) };
-        sum1(cl, cr, lx, rx, blocks, left, right)
-    }
-
-    /// Stereo, the polyphase source.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn poly2(
-        l: Rows<'_>,
-        r: Rows<'_>,
-        lx: &[f32],
-        rx: &[f32],
-        blocks: usize,
-        lr: [f64; 4],
-    ) -> [f64; 4] {
-        check_rows(&l, &r, blocks);
-        // SAFETY: `check_rows`; the sum calls each source `blocks` times.
-        let (cl, cr) = unsafe { (rows(l), rows(r)) };
-        sum2(cl, cr, lx, rx, blocks, lr)
-    }
-
-    /// 4 or 6 channels, the polyphase source.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) fn poly_lanes<const CH: usize>(
+    pub(super) fn polyphase<const CH: usize>(
         l: Rows<'_>,
         r: Rows<'_>,
         lx: &[f32],
@@ -689,9 +600,9 @@ mod avx2 {
         right: &mut [f64],
     ) {
         check_rows(&l, &r, blocks);
-        // SAFETY: `check_rows`; the sum calls each source `blocks` times.
+        // SAFETY: `check_rows`; each sum calls each source `blocks` times.
         let (cl, cr) = unsafe { (rows(l), rows(r)) };
-        sum_lanes::<CH>(cl, cr, lx, rx, blocks, left, right);
+        sum::<CH>(cl, cr, lx, rx, blocks, left, right);
     }
 }
 
@@ -710,8 +621,7 @@ mod tests {
         let k = Avx2::detect().expect("AVX2 CPU, no Avx2");
         let coeffs: Vec<f32> = (0..4096).map(|i| 1.0 / (1.0 + i as f32)).collect();
         let table: &'static Polyphase = Box::leak(Box::new(Polyphase::new(&coeffs, 7)));
-        // (300, true): the polyphase kernel's fallback at an increment with a fraction
-        for (inc, poly) in [(300, false), (7 << 12, false), (7 << 12, true), (300, true)] {
+        for (inc, poly) in [(300, false), (7 << 12, false), (7 << 12, true)] {
             for m in 1..=13usize {
                 for ch in [1usize, 2, 4, 6] {
                     let lx: Vec<f32> = (0..m * ch).map(|i| (i as f32 * 0.37).sin()).collect();
@@ -720,7 +630,7 @@ mod tests {
                     let (mut l, mut r) = (vec![0.5; ch], vec![-0.25; ch]);
                     let args = (&coeffs[..], &lx[..], &rx[..], m, fl, fr, inc);
                     let done = if poly {
-                        taps(Poly(k, table), ch, args, &mut l, &mut r)
+                        taps(Avx2Poly(k, table), ch, args, &mut l, &mut r)
                     } else {
                         taps(k, ch, args, &mut l, &mut r)
                     };
@@ -750,8 +660,7 @@ mod tests {
 
     /// The dispatch's kernel at every vector layout: the polyphase one while the ratio is >= 1
     /// at both ends of a call (exactly 1 included), the gather one below 1 and on a ramp down
-    /// from above 1. (Picking the polyphase kernel on a ramp would not show here: its fallback
-    /// at an increment with a fraction is the gather kernel.)
+    /// from above 1.
     #[test]
     fn dispatch_picks_the_kernel() {
         use crate::{ConverterType, Resampler};

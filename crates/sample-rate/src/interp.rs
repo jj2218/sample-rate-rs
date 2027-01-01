@@ -10,10 +10,6 @@ const SRC_MIN_RATIO_DIFF: f64 = 1e-20;
 #[derive(Clone)]
 pub(crate) struct Interp {
     pub dirty: bool,
-    pub in_count: i64,
-    pub in_used: i64,
-    pub out_count: i64,
-    pub out_gen: i64,
     /// The previous call's last frame; on a new or reset converter set from the first call's
     /// first frame (so a first call given one frame reads that frame as its predecessor).
     pub last_value: Vec<f32>,
@@ -24,10 +20,6 @@ impl Interp {
     pub fn new(channels: i32) -> Self {
         Self {
             dirty: false,
-            in_count: 0,
-            in_used: 0,
-            out_count: 0,
-            out_gen: 0,
             last_value: vec![0.0; channels as usize],
         }
     }
@@ -77,8 +69,8 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
         return Ok(());
     }
     let ch = if CH == 0 { st.channels as usize } else { CH };
-    let chl = i64::from(st.channels);
-    let chf = f64::from(st.channels);
+    let chl = ch as i64;
+    let chf = ch as f64;
     let din = data.data_in;
 
     if !p.dirty {
@@ -87,124 +79,76 @@ fn process_ch<const CH: usize, const LINEAR: bool>(
         p.dirty = true;
     }
 
-    p.in_count = data.input_frames * chl;
-    p.out_count = data.output_frames * chl;
-    p.in_used = 0;
-    p.out_gen = 0;
+    let in_count = data.input_frames * chl;
+    let out_count = data.output_frames * chl;
+    let mut out_gen = 0;
 
     let mut src_ratio = st.last_ratio;
     if is_bad_src_ratio(src_ratio) {
         return Err(Error::BadInternalState);
     }
-    let mut input_index = st.last_position;
+    let ramps = (st.last_ratio - data.src_ratio).abs() > SRC_MIN_RATIO_DIFF;
+    let mut step = 1.0 / src_ratio;
+    let (whole, mut input_index) = split_index(st.last_position);
+    let mut in_used = chl * whole;
 
-    // Calculate samples before first sample in input array. (Redundant in this port: the main
-    // loop's `last_value` branch computes the same frames; kept as the C's structure. Deleting
-    // it is an equivalent mutant.)
-    while input_index < 1.0 && p.out_gen < p.out_count {
-        let need = if LINEAR {
-            chf * (1.0 + input_index)
-        } else {
-            chf * input_index
-        };
-        // ZOH never breaks here: its need, ch * input_index, is below ch, and in_count >= ch.
-        if p.in_used as f64 + need >= p.in_count as f64 {
-            hit(Hit::InterpFirstBreak);
-            break;
-        }
-        if let Some(r) = ramp(
-            st.last_ratio,
-            data.src_ratio,
-            p.out_gen,
-            p.out_count,
-            SRC_MIN_RATIO_DIFF,
-        ) {
-            hit(Hit::InterpRamp);
-            src_ratio = r;
-        }
-        for c in 0..ch {
-            let last = f64::from(p.last_value[c]);
-            data.data_out[p.out_gen as usize] = if LINEAR {
-                (last + input_index * (f64::from(din[c]) - last)) as f32
-            } else {
-                p.last_value[c]
-            };
-            p.out_gen += 1;
-        }
-        // Figure out the next index.
-        input_index += 1.0 / src_ratio;
-    }
-
-    let (whole, rem) = split_index(input_index);
-    p.in_used += chl * whole;
-    input_index = rem;
-
+    // The C's first loop (the frames before the input's first) is the `last_value` branch here.
     // Main processing loop.
     loop {
-        let at = p.in_used as f64 + chf * input_index;
+        let at = in_used as f64 + chf * input_index;
         let more = if LINEAR {
-            at < p.in_count as f64
+            at < in_count as f64
         } else {
-            at <= p.in_count as f64
+            at <= in_count as f64
         };
-        if !(p.out_gen < p.out_count && more) {
+        if !(out_gen < out_count && more) {
             break;
         }
-        if let Some(r) = ramp(
-            st.last_ratio,
-            data.src_ratio,
-            p.out_gen,
-            p.out_count,
-            SRC_MIN_RATIO_DIFF,
-        ) {
+        if ramps {
             hit(Hit::InterpRamp);
-            src_ratio = r;
+            src_ratio = ramp(st.last_ratio, data.src_ratio, out_gen, out_count);
+            step = 1.0 / src_ratio;
         }
-        let (used, at) = (p.in_used as usize, p.out_gen as usize);
+        let (used, at) = (in_used as usize, out_gen as usize);
         let out = &mut data.data_out[at..at + ch];
-        // in_used is a multiple of channels: 0 here only in the linear case above.
-        if used >= ch {
-            let prev = &din[used - ch..used];
-            if LINEAR {
-                lerp::<CH>(out, prev, &din[used..used + ch], input_index);
-            } else {
-                out.copy_from_slice(prev);
-            }
+        // in_used is a multiple of channels.
+        let prev = if used >= ch {
+            &din[used - ch..used]
         } else {
-            // Linear only, given the loop above (ZOH's leaves in_used >= ch).
             hit(Hit::InterpLastValue);
-            if LINEAR {
-                lerp::<CH>(out, &p.last_value, &din[used..used + ch], input_index);
-            } else {
-                out.copy_from_slice(&p.last_value);
-            }
+            &p.last_value[..ch]
+        };
+        if LINEAR {
+            lerp::<CH>(out, prev, &din[used..used + ch], input_index);
+        } else {
+            out.copy_from_slice(prev);
         }
-        p.out_gen += chl;
+        out_gen += chl;
         // Figure out the next index.
-        input_index += 1.0 / src_ratio;
+        input_index += step;
         let (whole, rem) = split_index(input_index);
-        p.in_used += chl * whole;
+        in_used += chl * whole;
         input_index = rem;
     }
 
-    if p.in_used > p.in_count {
+    if in_used > in_count {
         hit(Hit::InterpPastInput);
-        input_index += ((p.in_used - p.in_count) / chl) as f64;
-        p.in_used = p.in_count;
+        input_index += ((in_used - in_count) / chl) as f64;
+        in_used = in_count;
     }
 
     st.last_position = input_index;
 
-    if p.in_used > 0 {
-        let used = p.in_used as usize;
+    if in_used > 0 {
+        let used = in_used as usize;
         p.last_value.copy_from_slice(&din[used - ch..used]);
     }
 
     // Save current ratio rather then target ratio.
     st.last_ratio = src_ratio;
 
-    data.input_frames_used = p.in_used / chl;
-    data.output_frames_gen = p.out_gen / chl;
+    data.input_frames_used = in_used / chl;
+    data.output_frames_gen = out_gen / chl;
     Ok(())
 }
 

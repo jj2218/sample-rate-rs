@@ -1,8 +1,10 @@
-//! Sample rate conversion in pure Rust: a port of libsamplerate 0.2.2 (Secret Rabbit Code, BSD-2,
-//! see NOTICE) whose output is bit for bit the C's (built without `-ffast-math` and without
-//! floating-point contraction, the operation order its source states): its five converters
-//! (three band-limited sinc filters, zero-order hold, linear), any channel count, ratios from
-//! 1/256 to 256, changed smoothly between calls (varispeed).
+//! Audio sample rate conversion (resampling) in pure Rust: a port of libsamplerate (Secret Rabbit
+//! Code), bit-exact with the C; sinc, linear and zero-order-hold converters.
+//!
+//! Ported from libsamplerate 0.2.2 (BSD-2, see NOTICE), its output bit for bit the C's (built
+//! without `-ffast-math` and without floating-point contraction, the operation order its source
+//! states): its five converters (three band-limited sinc filters, zero-order hold, linear), any
+//! channel count, ratios from 1/256 to 256, changed smoothly between calls (varispeed).
 //!
 //! ```
 //! use sample_rate::{ConverterType, Resampler};
@@ -23,6 +25,10 @@
 //! API (`src_callback_read`); [`short_to_float`], [`float_to_short`], [`int_to_float`] and
 //! [`float_to_int`] convert to and from 16- and 32-bit PCM as the C's do; [`is_valid_ratio`]
 //! checks a ratio.
+//!
+//! **Delay and length:** the sinc converters' output is aligned with the input; linear and
+//! zero-order hold lag one input frame. A whole signal gives its length times the ratio, a frame
+//! more or less (see [`convert`]). Equal rates still filter: skip the conversion.
 //!
 //! Where the API differs from the C's: input is whole frames ([`Error::PartialFrame`]); input
 //! after the end of a stream is an error ([`Error::Ended`]) until a reset; errors carry their
@@ -61,10 +67,9 @@ use std::fmt;
 /// reaching (`hit`), so a test can assert its inputs reach each one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Hit {
-    /// interp: the linear previous frame from `last_value` (the C reads before its input).
+    /// interp: the previous frame from `last_value` (linear, one input frame: the C reads before
+    /// its input).
     InterpLastValue,
-    /// interp: the first loop out of input.
-    InterpFirstBreak,
     /// interp: the input index past the input.
     InterpPastInput,
     /// interp: a ratio ramp.
@@ -101,7 +106,6 @@ pub(crate) enum Hit {
     #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
     Avx2Blocks,
     /// simd: the polyphase kernel did blocks.
-    #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
     PolyBlocks,
     /// simd: the 4/6-channel lanes did blocks (either kernel).
     #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
@@ -412,11 +416,10 @@ fn split_index(x: f64) -> (i64, f64) {
 }
 
 /// The C's ratio ramp: the ratio after `out_gen` of `out_count` output samples, moving from
-/// `last` to `ratio` over the call, if they differ by more than `min_diff`.
+/// `last` to `ratio` over the call.
 #[inline(always)]
-fn ramp(last: f64, ratio: f64, out_gen: i64, out_count: i64, min_diff: f64) -> Option<f64> {
-    (out_count > 0 && (last - ratio).abs() > min_diff)
-        .then_some(last + out_gen as f64 * (ratio - last) / out_count as f64)
+fn ramp(last: f64, ratio: f64, out_gen: i64, out_count: i64) -> f64 {
+    last + out_gen as f64 * (ratio - last) / out_count as f64
 }
 
 /// `fmod_one`: `x` minus its nearest integer, moved into [0, 1]. On the converters' serial
@@ -449,14 +452,11 @@ pub(crate) struct Data<'a> {
     pub src_ratio: f64,
 }
 
-/// `SRC_STATE`'s converter-independent fields (the callback ones live in [`CallbackResampler`]).
+/// `SRC_STATE`'s fields that every converter reads.
 #[derive(Clone)]
 pub(crate) struct Common {
     pub last_ratio: f64,
     pub last_position: f64,
-    /// The last error's number, as the C's `error`: no `src_error` reads it here, it exists for
-    /// the vs_c state comparison.
-    pub error: i32,
     pub channels: i32,
     /// The stream has ended (a call with `end_of_input` consumed all its input): more input is
     /// [`Error::Ended`] until a reset. The port's own (no C field).
@@ -471,116 +471,20 @@ pub(crate) enum Kind {
     Sinc(Box<sinc::Filter>),
 }
 
-/// `SRC_STATE`.
-#[derive(Clone)]
-pub(crate) struct State {
-    pub c: Common,
-    pub kind: Kind,
-    pub converter: ConverterType,
-}
-
-impl State {
-    /// `src_new` (`psrc_set_converter` and the converter's `*_state_new`).
-    fn new(converter: ConverterType, channels: usize) -> Result<Self, Error> {
-        // The C asserts `channels > 0` (an abort, or with NDEBUG undefined behaviour).
-        let bad = Error::BadChannelCount {
-            channels,
-            max: converter.max_channels(),
-        };
-        let channels = match i32::try_from(channels) {
-            Ok(c) if c > 0 => c,
-            _ => return Err(bad),
-        };
-        let kind = match converter {
-            ConverterType::Linear => Kind::Linear(interp::Interp::new(channels)),
-            ConverterType::ZeroOrderHold => Kind::Zoh(interp::Interp::new(channels)),
-            _ => Kind::Sinc(Box::new(sinc::Filter::new(converter, channels)?)),
-        };
-        let mut s = Self {
-            c: Common {
-                last_ratio: 0.0,
-                last_position: 0.0,
-                error: 0,
-                channels,
-                ended: false,
-            },
-            kind,
-            converter,
-        };
-        s.reset_converter();
-        Ok(s)
-    }
-
-    /// The converter's `*_reset`.
-    fn reset_converter(&mut self) {
-        match &mut self.kind {
-            Kind::Linear(p) | Kind::Zoh(p) => p.reset(),
-            Kind::Sinc(f) => f.reset(self.c.channels),
-        }
-    }
-
-    /// `src_reset` (less the callback fields).
-    fn reset(&mut self) {
-        self.reset_converter();
-        self.c.last_position = 0.0;
-        self.c.last_ratio = 0.0;
-        self.c.error = 0;
-        self.c.ended = false;
-    }
-
-    /// `src_set_ratio`.
-    fn set_ratio(&mut self, new_ratio: f64) -> Result<(), Error> {
-        if is_bad_src_ratio(new_ratio) {
-            return Err(Error::BadSrcRatio);
-        }
-        self.c.last_ratio = new_ratio;
-        Ok(())
-    }
-
-    /// `src_process` (its pointer checks hold by construction), refusing input after the end.
-    fn process(&mut self, data: &mut Data<'_>) -> Result<(), Error> {
-        if is_bad_src_ratio(data.src_ratio) {
-            return Err(Error::BadSrcRatio);
-        }
-        if self.c.ended && data.input_frames > 0 {
-            return Err(Error::Ended);
-        }
-        data.input_frames_used = 0;
-        data.output_frames_gen = 0;
-        // Special case for when last_ratio has not been set.
-        if self.c.last_ratio < 1.0 / SRC_MAX_RATIO {
-            self.c.last_ratio = data.src_ratio;
-        }
-        // The C picks `const_process` or `vari_process`: the same function for every converter.
-        match &mut self.kind {
-            Kind::Linear(p) => interp::process(&mut self.c, p, data, true),
-            Kind::Zoh(p) => interp::process(&mut self.c, p, data, false),
-            Kind::Sinc(f) => simd::sinc_vari_process(&mut self.c, f, data),
-        }?;
-        if data.end_of_input && data.input_frames_used == data.input_frames {
-            self.c.ended = true;
-        }
-        Ok(())
-    }
-
-    /// The ratio the next call starts from: `None` until a call or `set_ratio` sets it.
-    fn ratio(&self) -> Option<f64> {
-        (self.c.last_ratio >= 1.0 / SRC_MAX_RATIO).then_some(self.c.last_ratio)
-    }
-}
-
 /// A converter's state: libsamplerate's full API (`src_new`, `src_process`, `src_reset`,
 /// `src_set_ratio`; `clone` is `src_clone`).
 #[derive(Clone)]
 pub struct Resampler {
-    state: State,
+    c: Common,
+    kind: Kind,
+    converter: ConverterType,
 }
 
 impl fmt::Debug for Resampler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resampler")
-            .field("converter", &self.state.converter)
-            .field("channels", &self.state.c.channels)
+            .field("converter", &self.converter())
+            .field("channels", &self.channels())
             .finish_non_exhaustive()
     }
 }
@@ -588,11 +492,10 @@ impl fmt::Debug for Resampler {
 impl Resampler {
     /// A converter for `channels` interleaved channels (`src_new`). Its state grows with the
     /// channel count, as the C's: 4 bytes per channel for linear and ZOH (8 GiB at `i32::MAX`
-    /// channels), and a sinc converter's (at most 128 channels) delay line: best 439 KB,
-    /// medium 140 KB, fastest 59 KB per channel. On a CPU with AVX2 the first sinc converter
-    /// of each type in a process also builds a polyphase copy of its table, shared and kept
-    /// for the process (best: ~4 ms and 1.36 MB once; medium, fastest: less), so that
-    /// [`process`](Self::process) never allocates.
+    /// channels), and a sinc converter's (at most 128 channels) delay line: best 439 KB, medium 140
+    /// KB, fastest 59 KB per channel. The first sinc converter of each type in a process also
+    /// builds a polyphase copy of its table, shared and kept for the process (best: ~4 ms and 1.36
+    /// MB once; medium, fastest: less), so that [`process`](Self::process) never allocates.
     ///
     /// # Errors
     ///
@@ -600,13 +503,66 @@ impl Resampler {
     /// `i32::MAX`), [`Error::ConverterNotCompiled`] for a sinc converter whose feature is off,
     /// [`Error::BadChannelCount`] for more than 128 channels on a sinc converter.
     pub fn new(converter: ConverterType, channels: usize) -> Result<Self, Error> {
-        State::new(converter, channels).map(|state| Self { state })
+        let s = Self::without_table(converter, channels)?;
+        if let Kind::Sinc(f) = &s.kind {
+            sinc::Polyphase::of(f); // here, so that `process` never allocates, as the C's
+        }
+        Ok(s)
+    }
+
+    /// [`new`](Self::new), the polyphase table left to the first call that reads it: for the
+    /// one-call conversions, which allocate anyway and may not need it (a ratio below 1).
+    fn without_table(converter: ConverterType, channels: usize) -> Result<Self, Error> {
+        // The C asserts `channels > 0` (an abort, or with NDEBUG undefined behaviour).
+        let ch = match i32::try_from(channels) {
+            Ok(c) if c > 0 => c,
+            _ => {
+                return Err(Error::BadChannelCount {
+                    channels,
+                    max: converter.max_channels(),
+                });
+            }
+        };
+        let kind = match converter {
+            ConverterType::Linear => Kind::Linear(interp::Interp::new(ch)),
+            ConverterType::ZeroOrderHold => Kind::Zoh(interp::Interp::new(ch)),
+            _ => Kind::Sinc(Box::new(sinc::Filter::new(converter, ch)?)),
+        };
+        let mut s = Self {
+            c: Common {
+                last_ratio: 0.0,
+                last_position: 0.0,
+                channels: ch,
+                ended: false,
+            },
+            kind,
+            converter,
+        };
+        s.reset();
+        Ok(s)
     }
 
     /// Converts interleaved `input` into `output` at `ratio` (output rate / input rate;
     /// `src_process`). `input` holds whole frames; `output.len() / channels` output frames are
     /// available (a remainder is left as it is). When the ratio differs from the previous
-    /// call's, it moves linearly from that to `ratio` over this call's output (varispeed).
+    /// call's, it moves linearly from that to `ratio` over this call's output (varispeed): over
+    /// **all of `output`**, not the frames written. A buffer longer than needed ends the call short
+    /// of `ratio`, so pass only what the call can fill, or step with
+    /// [`set_ratio`](Self::set_ratio):
+    ///
+    /// ```
+    /// # use sample_rate::{ConverterType, Resampler, output_frames_max};
+    /// // Clock drift: a new ratio for each block of 480 stereo frames.
+    /// let mut src = Resampler::new(ConverterType::Linear, 2)?;
+    /// let (block, mut out) = ([0.0f32; 480 * 2], [0.0f32; 4096]);
+    /// for ratio in [1.0, 1.0002, 1.0001] {
+    ///     let room = output_frames_max(480, ratio) * 2;
+    ///     let done = src.process(&block, &mut out[..room], ratio, false)?;
+    ///     let _resampled = &out[..done.output_frames_gen * 2];
+    /// }
+    /// # Ok::<(), sample_rate::Error>(())
+    /// ```
+    ///
     /// `end_of_input`: no input follows, so a sinc converter flushes its delay line (linear and
     /// ZOH keep none); call again with the input not yet used, then with empty input until no
     /// output comes. Once a call with `end_of_input` has used all its input the stream has
@@ -636,6 +592,16 @@ impl Resampler {
                 channels: ch,
             });
         }
+        if is_bad_src_ratio(ratio) {
+            return Err(Error::BadSrcRatio);
+        }
+        if self.c.ended && !input.is_empty() {
+            return Err(Error::Ended);
+        }
+        // Special case for when last_ratio has not been set.
+        if self.ratio().is_none() {
+            self.c.last_ratio = ratio;
+        }
         let mut d = Data {
             input_frames: (input.len() / ch) as i64,
             output_frames: (output.len() / ch) as i64,
@@ -646,7 +612,15 @@ impl Resampler {
             end_of_input,
             src_ratio: ratio,
         };
-        self.state.process(&mut d)?;
+        // The C picks `const_process` or `vari_process`: the same function for every converter.
+        match &mut self.kind {
+            Kind::Linear(p) => interp::process(&mut self.c, p, &mut d, true),
+            Kind::Zoh(p) => interp::process(&mut self.c, p, &mut d, false),
+            Kind::Sinc(f) => simd::sinc_vari_process(&mut self.c, f, &mut d),
+        }?;
+        if end_of_input && d.input_frames_used == d.input_frames {
+            self.c.ended = true;
+        }
         Ok(Processed {
             input_frames_used: d.input_frames_used as usize,
             output_frames_gen: d.output_frames_gen as usize,
@@ -660,31 +634,41 @@ impl Resampler {
     ///
     /// [`Error::BadSrcRatio`] for a ratio outside [1/256, 256] or NaN (the converter unchanged).
     pub fn set_ratio(&mut self, ratio: f64) -> Result<(), Error> {
-        self.state.set_ratio(ratio)
+        if is_bad_src_ratio(ratio) {
+            return Err(Error::BadSrcRatio);
+        }
+        self.c.last_ratio = ratio;
+        Ok(())
     }
 
     /// The ratio the next call starts from (the last call's final ratio, or
     /// [`set_ratio`](Self::set_ratio)'s); `None` on a new or reset converter.
     #[must_use]
     pub fn ratio(&self) -> Option<f64> {
-        self.state.ratio()
+        (self.c.last_ratio >= 1.0 / SRC_MAX_RATIO).then_some(self.c.last_ratio)
     }
 
     /// Back to the state of a new converter (`src_reset`): a new stream.
     pub fn reset(&mut self) {
-        self.state.reset();
+        match &mut self.kind {
+            Kind::Linear(p) | Kind::Zoh(p) => p.reset(),
+            Kind::Sinc(f) => f.reset(self.c.channels),
+        }
+        self.c.last_position = 0.0;
+        self.c.last_ratio = 0.0;
+        self.c.ended = false;
     }
 
     /// The channel count (`src_get_channels`).
     #[must_use]
     pub fn channels(&self) -> usize {
-        self.state.c.channels as usize
+        self.c.channels as usize
     }
 
     /// The converter.
     #[must_use]
     pub fn converter(&self) -> ConverterType {
-        self.state.converter
+        self.converter
     }
 }
 
@@ -705,7 +689,7 @@ pub fn convert_into(
     converter: ConverterType,
     channels: usize,
 ) -> Result<Processed, Error> {
-    Resampler::new(converter, channels)?.process(input, output, ratio, true)
+    Resampler::without_table(converter, channels)?.process(input, output, ratio, true)
 }
 
 /// An output size, in frames, that holds a whole stream of `input_frames` frames at a constant
@@ -728,6 +712,11 @@ pub fn output_frames_max(input_frames: usize, ratio: f64) -> usize {
 /// let input = vec![0.25f32; 2 * 44100]; // one second of stereo at 44.1 kHz
 /// let output = convert(&input, 44100, 48000, ConverterType::Linear, 2)?;
 /// assert!((output.len() / 2).abs_diff(48000) <= 1); // 48001
+///
+/// // Exactly the input's length times the ratio, rounded up (a frame added or cut):
+/// let mut packet = convert(&input[..2 * 441], 44100, 48000, ConverterType::Linear, 2)?;
+/// packet.resize((441 * 48000usize).div_ceil(44100) * 2, 0.0);
+/// assert_eq!(packet.len(), 2 * 480);
 /// # Ok::<(), sample_rate::Error>(())
 /// ```
 ///
@@ -744,7 +733,7 @@ pub fn convert(
     channels: usize,
 ) -> Result<Vec<f32>, Error> {
     let ratio = f64::from(to_rate) / f64::from(from_rate);
-    let mut rs = Resampler::new(converter, channels)?;
+    let mut rs = Resampler::without_table(converter, channels)?;
     if is_bad_src_ratio(ratio) {
         return Err(Error::BadSrcRatio);
     }
@@ -793,14 +782,12 @@ pub fn convert(
 /// [`reset`](Self::reset). `clone` is `src_clone` (the callback cloned too).
 #[derive(Clone)]
 pub struct CallbackResampler<F> {
-    state: State,
+    resampler: Resampler,
     callback: F,
     /// The callback's last input.
     buf: Vec<f32>,
-    /// `saved_data`'s offset into `buf`, in samples.
-    saved_at: usize,
-    /// `saved_frames`: frames left in `buf` after `saved_at`.
-    saved_frames: i64,
+    /// The samples of `buf` used (`saved_data`, `saved_frames`: the rest).
+    used: usize,
     /// A fill's error met after this read wrote frames: returned by the next read.
     pending: Option<Error>,
 }
@@ -808,8 +795,8 @@ pub struct CallbackResampler<F> {
 impl<F> fmt::Debug for CallbackResampler<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallbackResampler")
-            .field("converter", &self.state.converter)
-            .field("channels", &self.state.c.channels)
+            .field("converter", &self.resampler.converter)
+            .field("channels", &self.resampler.channels())
             .finish_non_exhaustive()
     }
 }
@@ -823,11 +810,10 @@ impl<F: FnMut(&mut Vec<f32>)> CallbackResampler<F> {
     /// As [`Resampler::new`].
     pub fn new(callback: F, converter: ConverterType, channels: usize) -> Result<Self, Error> {
         Ok(Self {
-            state: State::new(converter, channels)?,
+            resampler: Resampler::new(converter, channels)?,
             callback,
             buf: Vec::new(),
-            saved_at: 0,
-            saved_frames: 0,
+            used: 0,
             pending: None,
         })
     }
@@ -852,93 +838,58 @@ impl<F: FnMut(&mut Vec<f32>)> CallbackResampler<F> {
     /// read returns the error.
     #[allow(clippy::missing_panics_doc)] // its `panic!` is in test and fuzz builds only
     pub fn read(&mut self, output: &mut [f32], ratio: f64) -> Result<usize, Error> {
-        let ch = self.state.c.channels as usize;
-        let frames = (output.len() / ch) as i64;
-        if frames <= 0 {
+        let ch = self.channels();
+        let frames = output.len() / ch;
+        if frames == 0 {
             return Ok(0);
         }
         if let Some(e) = self.pending.take() {
             return Err(e);
         }
         if is_bad_src_ratio(ratio) {
-            self.state.c.error = SRC_ERR_BAD_SRC_RATIO;
             return Err(Error::BadSrcRatio);
         }
-        let mut at = self.saved_at;
-        let mut input_frames = self.saved_frames;
-        let mut out_at = 0usize;
-        let mut output_frames = frames;
-        let mut end_of_input = false;
-        let mut output_frames_gen = 0i64;
-        let mut error = None;
-        while output_frames_gen < frames {
-            if input_frames == 0 {
-                // Consistent before the callback runs: a panic in it leaves nothing pending.
-                (self.saved_at, self.saved_frames) = (0, 0);
-                self.buf.clear();
-                (self.callback)(&mut self.buf);
-                at = 0;
-                if !self.buf.len().is_multiple_of(ch) {
-                    error = Some(Error::PartialFrame {
-                        samples: self.buf.len(),
-                        channels: ch,
-                    });
+        let mut made = 0;
+        while made < frames {
+            if self.used == self.buf.len() {
+                // Taken: a panic in the callback leaves nothing pending.
+                let mut fill = std::mem::take(&mut self.buf);
+                self.used = 0;
+                fill.clear();
+                (self.callback)(&mut fill);
+                self.buf = fill;
+            }
+            let end = self.buf.is_empty();
+            let input = &self.buf[self.used..];
+            match self
+                .resampler
+                .process(input, &mut output[made * ch..], ratio, end)
+            {
+                Ok(p) => {
+                    self.used += p.input_frames_used * ch;
+                    made += p.output_frames_gen;
+                    if p.output_frames_gen == 0 && (end || p.input_frames_used == 0) {
+                        // Without the end unreachable: with input pending and room for output,
+                        // every call makes progress.
+                        #[cfg(any(test, fuzzing))]
+                        assert!(end, "a callback read made no progress");
+                        break;
+                    }
+                }
+                Err(e) => {
+                    // The fill can't be used (a partial frame, data after the end): dropped.
+                    self.buf.clear();
+                    self.used = 0;
+                    if made == 0 {
+                        return Err(e);
+                    }
+                    hit(Hit::ReadPending);
+                    self.pending = Some(e);
                     break;
                 }
-                input_frames = (self.buf.len() / ch) as i64;
-                if input_frames == 0 {
-                    end_of_input = true;
-                }
-            }
-            let mut d = Data {
-                data_in: &self.buf[at..],
-                data_out: &mut output[out_at..],
-                input_frames,
-                output_frames,
-                input_frames_used: 0,
-                output_frames_gen: 0,
-                end_of_input,
-                src_ratio: ratio,
-            };
-            // Ended (a fill after the end), else unreachable: the ratio is checked above.
-            if let Err(e) = self.state.process(&mut d) {
-                error = Some(e);
-                break;
-            }
-            at += d.input_frames_used as usize * ch;
-            input_frames -= d.input_frames_used;
-            out_at += d.output_frames_gen as usize * ch;
-            output_frames -= d.output_frames_gen;
-            output_frames_gen += d.output_frames_gen;
-            if end_of_input && d.output_frames_gen == 0 {
-                break;
-            }
-            // Unreachable: with input pending and room for output, every call makes progress
-            // (the C's loop, without the end check, would spin here forever).
-            if d.input_frames_used == 0 && d.output_frames_gen == 0 {
-                #[cfg(any(test, fuzzing))]
-                panic!("a callback read made no progress");
-                #[cfg(not(any(test, fuzzing)))]
-                break;
             }
         }
-        if let Some(e) = error {
-            // The fill can't be used (a partial frame, data after the end): dropped.
-            (self.saved_at, self.saved_frames) = (0, 0);
-            self.buf.clear();
-            if let Some(code) = e.code() {
-                self.state.c.error = code;
-            }
-            if output_frames_gen > 0 {
-                hit(Hit::ReadPending);
-                self.pending = Some(e);
-                return Ok(output_frames_gen as usize);
-            }
-            return Err(e);
-        }
-        self.saved_at = at;
-        self.saved_frames = input_frames;
-        Ok(output_frames_gen as usize)
+        Ok(made)
     }
 
     /// Sets the ratio to start the next read from (`src_set_ratio`).
@@ -947,33 +898,33 @@ impl<F: FnMut(&mut Vec<f32>)> CallbackResampler<F> {
     ///
     /// [`Error::BadSrcRatio`] for a ratio outside [1/256, 256] or NaN (the converter unchanged).
     pub fn set_ratio(&mut self, ratio: f64) -> Result<(), Error> {
-        self.state.set_ratio(ratio)
+        self.resampler.set_ratio(ratio)
     }
 
     /// The ratio the next read starts from; `None` on a new or reset converter.
     #[must_use]
     pub fn ratio(&self) -> Option<f64> {
-        self.state.ratio()
+        self.resampler.ratio()
     }
 
     /// Back to the state of a new converter, the callback's pending input dropped (`src_reset`).
     pub fn reset(&mut self) {
-        self.state.reset();
-        self.saved_at = 0;
-        self.saved_frames = 0;
+        self.resampler.reset();
+        self.buf.clear();
+        self.used = 0;
         self.pending = None;
     }
 
     /// The channel count (`src_get_channels`).
     #[must_use]
     pub fn channels(&self) -> usize {
-        self.state.c.channels as usize
+        self.resampler.channels()
     }
 
     /// The converter.
     #[must_use]
     pub fn converter(&self) -> ConverterType {
-        self.state.converter
+        self.resampler.converter
     }
 
     /// The callback.

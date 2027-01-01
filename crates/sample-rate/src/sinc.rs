@@ -94,7 +94,6 @@ fn coeffs(converter: ConverterType) -> Option<(&'static [f32], i32, &'static Onc
 /// fraction), so all taps of a half share one fraction and their coefficient pairs `i`, `i + 1`
 /// lie `increment` apart: row `p` holds `coeffs[p + j * increment]` for `j` descending, and a
 /// half's taps (and their `i + 1` partners) are consecutive floats of one row.
-#[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))] // AVX2 only
 pub(crate) struct Polyphase {
     /// The table's increment, as the filter's (whole coefficients).
     pub increment: usize,
@@ -106,7 +105,6 @@ pub(crate) struct Polyphase {
     recip: u64,
 }
 
-#[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
 impl Polyphase {
     /// The table of `coeffs` for filter increment `increment`.
     pub(crate) fn new(coeffs: &[f32], increment: usize) -> Self {
@@ -163,17 +161,10 @@ impl Polyphase {
 /// `SINC_FILTER`.
 #[derive(Clone)]
 pub(crate) struct Filter {
-    pub in_count: i64,
-    pub in_used: i64,
-    pub out_count: i64,
-    pub out_gen: i64,
     pub coeff_half_len: i32,
     pub index_inc: i32,
-    pub src_ratio: f64,
-    pub input_index: f64,
     pub coeffs: &'static [f32],
-    /// The coefficients' [`Polyphase`] table (built in `Filter::new`: `simd::prepare`).
-    #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
+    /// The coefficients' [`Polyphase`] table (built in `Resampler::new`, or on first use).
     pub polyphase: &'static OnceLock<Polyphase>,
     pub b_current: i32,
     pub b_end: i32,
@@ -181,8 +172,6 @@ pub(crate) struct Filter {
     pub b_len: i32,
     /// `b_len + channels` samples.
     pub buffer: Vec<f32>,
-    /// `left_calc` then `right_calc` (`channels` each), the any-count layout's accumulators.
-    pub calc: Vec<f64>,
 }
 
 impl Filter {
@@ -205,15 +194,9 @@ impl Filter {
         // There is a <= check against samples_in_hand requiring a buffer bigger than the
         // calculation above.
         b_len += 1;
-        let filter = Self {
-            in_count: 0,
-            in_used: 0,
-            out_count: 0,
-            out_gen: 0,
+        Ok(Self {
             coeff_half_len,
             index_inc,
-            src_ratio: 0.0,
-            input_index: 0.0,
             coeffs,
             polyphase,
             b_current: 0,
@@ -221,12 +204,7 @@ impl Filter {
             b_real_end: 0,
             b_len,
             buffer: vec![0.0; (b_len + channels) as usize],
-            calc: vec![0.0; 2 * channels as usize],
-        };
-        // The polyphase table, where the AVX2 kernels will use it: built here (once per
-        // converter type) so `process` never allocates, as the C's.
-        crate::simd::prepare(&filter);
-        Ok(filter)
+        })
     }
 
     /// `sinc_reset`.
@@ -234,8 +212,6 @@ impl Filter {
         self.b_current = 0;
         self.b_end = 0;
         self.b_real_end = -1;
-        self.src_ratio = 0.0;
-        self.input_index = 0.0;
         let b_len = self.b_len as usize;
         self.buffer[..b_len].fill(0.0);
         // Set this for a sanity check.
@@ -286,6 +262,73 @@ impl Kernel for Portable {
     }
 }
 
+/// The polyphase kernel in plain arrays, for ratio >= 1: a half's coefficients are consecutive
+/// floats sharing one fraction, so LLVM vectorises the products with the target's baseline
+/// (SSE2, NEON); the sums stay in the C's order.
+#[derive(Clone, Copy)]
+pub(crate) struct Poly(pub &'static Polyphase);
+
+impl Kernel for Poly {
+    #[inline(always)]
+    fn taps<const CH: usize>(
+        self,
+        _: &[f32],
+        lx: &[f32],
+        rx: &[f32],
+        m: usize,
+        fl: i32,
+        fr: i32,
+        increment: i32,
+        left: &mut [f64],
+        right: &mut [f64],
+    ) -> usize {
+        const B: usize = 4;
+        let n = m / B * B;
+        if n == 0 || increment as usize != self.0.increment << SHIFT_BITS {
+            return 0;
+        }
+        // four taps' coefficients (`icoeff`) per item
+        let coeffs = |f: i32| {
+            let ((c0, c1), fraction) = (self.0.taps(f, n), fp_to_double(f));
+            let c = c0.as_chunks::<B>().0.iter().zip(c1.as_chunks::<B>().0);
+            c.map(move |(c0, c1)| -> [f64; B] {
+                let d: [f32; B] = std::array::from_fn(|k| c1[k] - c0[k]);
+                std::array::from_fn(|k| f64::from(c0[k]) + fraction * f64::from(d[k]))
+            })
+        };
+        let xl = lx[..n * CH].chunks_exact(B * CH);
+        let xr = rx[rx.len() - n * CH..].chunks_exact(B * CH).rev();
+        // per channel left and right, in registers
+        let mut sums: [[f64; 2]; CH] = std::array::from_fn(|c| [left[c], right[c]]);
+        for ((cl, cr), (xl, xr)) in coeffs(fl).zip(coeffs(fr)).zip(xl.zip(xr)) {
+            if CH == 1 {
+                // the products first: they vectorise
+                let pl: [f64; B] = std::array::from_fn(|k| cl[k] * f64::from(xl[k]));
+                let pr: [f64; B] = std::array::from_fn(|k| cr[k] * f64::from(xr[B - 1 - k]));
+                for (pl, pr) in pl.iter().zip(&pr) {
+                    sums[0][0] += pl;
+                    sums[0][1] += pr;
+                }
+                continue;
+            }
+            for k in 0..B {
+                let (xl, xr) = (&xl[k * CH..][..CH], &xr[(B - 1 - k) * CH..][..CH]);
+                for c in 0..CH {
+                    sums[c][0] += cl[k] * f64::from(xl[c]);
+                }
+                for c in 0..CH {
+                    sums[c][1] += cr[k] * f64::from(xr[c]);
+                }
+            }
+        }
+        for (c, s) in sums.iter().enumerate() {
+            [left[c], right[c]] = *s;
+        }
+        hit(Hit::PolyBlocks);
+        n
+    }
+}
+
 /// `calc_output_single` / `_stereo` / `_quad` / `_hex` / `_multi`: one output frame into `output`
 /// (`ch` samples), `scale` times the left plus the right half of the filter. `left` and `right`
 /// are the zeroed accumulators, `ch` long (`CH`, or any count when `CH` is 0).
@@ -293,11 +336,7 @@ impl Kernel for Portable {
 #[inline(always)]
 fn calc_output<const CH: usize, K: Kernel>(
     k: K,
-    coeffs: &[f32],
-    buffer: &[f32],
-    b_end: i32,
-    b_current: i32,
-    coeff_half_len: i32,
+    filter: &Filter,
     increment: i32,
     start_filter_index: i32,
     scale: f64,
@@ -305,6 +344,7 @@ fn calc_output<const CH: usize, K: Kernel>(
     right: &mut [f64],
     output: &mut [f32],
 ) {
+    let (coeffs, buffer, b_current) = (filter.coeffs, &filter.buffer[..], filter.b_current);
     let ch = if CH == 0 { left.len() } else { CH };
     let chi = ch as i32;
     let icoeff = |filter_index: i32| {
@@ -314,7 +354,7 @@ fn calc_output<const CH: usize, K: Kernel>(
     };
 
     // Convert input parameters into fixed point.
-    let max_filter_index = int_to_fp(coeff_half_len);
+    let max_filter_index = int_to_fp(filter.coeff_half_len);
 
     // First apply the left half of the filter.
     let mut filter_index = start_filter_index;
@@ -361,9 +401,10 @@ fn calc_output<const CH: usize, K: Kernel>(
     // `b_end == b_len`) the right half's first tap can reach `ch - 1` samples past it, into the
     // guard samples `reset` fills (the C reads them too and its assert fires): there only the
     // memory bound holds (`buffer` is `b_len + ch` samples).
-    let clipped = b_end as usize + ch == buffer.len();
-    debug_assert!(dl + nl * ch <= b_end as usize);
-    debug_assert!(d + ch <= b_end as usize || clipped && d + ch <= buffer.len());
+    let b_end = filter.b_end as usize;
+    let clipped = b_end + ch == buffer.len();
+    debug_assert!(dl + nl * ch <= b_end);
+    debug_assert!(d + ch <= b_end || clipped && d + ch <= buffer.len());
     let (lx, rx) = (&buffer[dl..dl + nl * ch], &buffer[d + ch - nr * ch..d + ch]);
     let m = nl.min(nr);
     let done = k.taps::<CH>(coeffs, lx, rx, m, fl, fr, increment, left, right);
@@ -407,6 +448,31 @@ fn calc_output<const CH: usize, K: Kernel>(
     }
 }
 
+/// What one output frame's ratio fixes.
+struct Step {
+    /// The filter index's step per tap: the table's increment, times a ratio below 1.
+    float_increment: f64,
+    /// The same in fixed point.
+    increment: i32,
+    /// The output's scale.
+    scale: f64,
+    /// The input position's step per output frame.
+    input: f64,
+}
+
+impl Step {
+    #[inline(always)]
+    fn new(src_ratio: f64, index_inc: i32) -> Self {
+        let float_increment = f64::from(index_inc) * if src_ratio < 1.0 { src_ratio } else { 1.0 };
+        Self {
+            float_increment,
+            increment: double_to_fp(float_increment),
+            scale: float_increment / f64::from(index_inc),
+            input: 1.0 / src_ratio,
+        }
+    }
+}
+
 /// The process loop for `CH` channels (0: any count) with tap kernel `k` (see [`crate::simd`]).
 #[inline(always)]
 pub(crate) fn vari_process<const CH: usize, K: Kernel>(
@@ -419,10 +485,8 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
     let ch = channels as usize;
     debug_assert!(CH == 0 || CH == ch);
     let chl = i64::from(channels);
-    filter.in_count = data.input_frames * chl;
-    filter.out_count = data.output_frames * chl;
-    filter.in_used = 0;
-    filter.out_gen = 0;
+    let out_count = data.output_frames * chl;
+    let mut out_gen = 0;
 
     let mut src_ratio = st.last_ratio;
     if is_bad_src_ratio(src_ratio) {
@@ -450,17 +514,19 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
     input_index = rem;
 
     let terminate = 1.0 / src_ratio + 1e-20;
+    let ramps = (st.last_ratio - data.src_ratio).abs() > SINC_MIN_RATIO_DIFF;
+    let mut step = Step::new(src_ratio, filter.index_inc);
+
+    // Any count's sums (`left_calc`, then `right_calc`); the fixed layouts have their own.
+    let mut sums = [0.0; 2 * MAX_CHANNELS as usize];
 
     // Main processing loop.
-    while filter.out_gen < filter.out_count {
+    while out_gen < out_count {
         // Need to reload buffer?
         let mut samples_in_hand = (filter.b_end - filter.b_current + filter.b_len) % filter.b_len;
 
         if samples_in_hand <= half_filter_chan_len {
-            // The C stores prepare_data's result in state->error, success (0) included.
-            let r = prepare_data(filter, channels, data, half_filter_chan_len);
-            st.error = r.err().and_then(Error::code).unwrap_or(0);
-            r?;
+            prepare_data(filter, channels, data, half_filter_chan_len)?;
             samples_in_hand = (filter.b_end - filter.b_current + filter.b_len) % filter.b_len;
             if samples_in_hand <= half_filter_chan_len {
                 hit(Hit::SincStarved);
@@ -478,72 +544,37 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
             }
         }
 
-        if let Some(r) = ramp(
-            st.last_ratio,
-            data.src_ratio,
-            filter.out_gen,
-            filter.out_count,
-            SINC_MIN_RATIO_DIFF,
-        ) {
+        if ramps {
             hit(Hit::SincRamp);
-            src_ratio = r;
+            src_ratio = ramp(st.last_ratio, data.src_ratio, out_gen, out_count);
+            step = Step::new(src_ratio, filter.index_inc);
         }
 
-        let float_increment =
-            f64::from(filter.index_inc) * if src_ratio < 1.0 { src_ratio } else { 1.0 };
-        let increment = double_to_fp(float_increment);
+        let start_filter_index = double_to_fp(input_index * step.float_increment);
 
-        let start_filter_index = double_to_fp(input_index * float_increment);
-
-        let at = filter.out_gen as usize;
-        let scale = float_increment / f64::from(filter.index_inc);
+        let at = out_gen as usize;
         let out = &mut data.data_out[at..at + ch];
-        let (coeffs, buffer, b_end, b_current, coeff_half_len) = (
-            filter.coeffs,
-            &filter.buffer,
-            filter.b_end,
-            filter.b_current,
-            filter.coeff_half_len,
-        );
-        if CH == 0 {
-            let (left, right) = filter.calc.split_at_mut(ch);
-            left.fill(0.0);
-            right.fill(0.0);
-            calc_output::<0, K>(
-                k,
-                coeffs,
-                buffer,
-                b_end,
-                b_current,
-                coeff_half_len,
-                increment,
-                start_filter_index,
-                scale,
-                left,
-                right,
-                out,
-            );
+        let (mut l, mut r) = ([0.0; CH], [0.0; CH]);
+        let (left, right) = if CH == 0 {
+            sums[..2 * ch].fill(0.0);
+            sums[..2 * ch].split_at_mut(ch)
         } else {
-            let (mut left, mut right) = ([0.0; CH], [0.0; CH]);
-            calc_output::<CH, K>(
-                k,
-                coeffs,
-                buffer,
-                b_end,
-                b_current,
-                coeff_half_len,
-                increment,
-                start_filter_index,
-                scale,
-                &mut left,
-                &mut right,
-                out,
-            );
-        }
-        filter.out_gen += chl;
+            (&mut l[..], &mut r[..])
+        };
+        calc_output::<CH, K>(
+            k,
+            filter,
+            step.increment,
+            start_filter_index,
+            step.scale,
+            left,
+            right,
+            out,
+        );
+        out_gen += chl;
 
         // Figure out the next index.
-        input_index += 1.0 / src_ratio;
+        input_index += step.input;
         let (whole, rem) = split_index(input_index);
         filter.b_current =
             ((i64::from(filter.b_current) + chl * whole) % i64::from(filter.b_len)) as i32;
@@ -555,8 +586,7 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
     // Save current ratio rather then target ratio.
     st.last_ratio = src_ratio;
 
-    data.input_frames_used = filter.in_used / chl;
-    data.output_frames_gen = filter.out_gen / chl;
+    data.output_frames_gen = out_gen / chl;
     Ok(())
 }
 
@@ -565,7 +595,7 @@ pub(crate) fn vari_process<const CH: usize, K: Kernel>(
 fn prepare_data(
     filter: &mut Filter,
     channels: i32,
-    data: &Data<'_>,
+    data: &mut Data<'_>,
     half_filter_chan_len: i32,
 ) -> Result<(), Error> {
     if filter.b_real_end >= 0 {
@@ -594,7 +624,8 @@ fn prepare_data(
     }
 
     // The C casts the remaining count to int first, wrong beyond 2^31 samples in one call.
-    len = (filter.in_count - filter.in_used).min(i64::from(len)) as i32;
+    let input = &data.data_in[data.input_frames_used as usize * channels as usize..];
+    len = (input.len() as i64).min(i64::from(len)) as i32;
     len -= len % channels;
 
     // The C's consistency check: unreachable (len was bounded by the buffer space above).
@@ -602,14 +633,13 @@ fn prepare_data(
         return Err(Error::SincPrepareDataBadLen);
     }
 
-    let (end, used) = (filter.b_end as usize, filter.in_used as usize);
-    filter.buffer[end..end + len as usize]
-        .copy_from_slice(&data.data_in[used..used + len as usize]);
+    let end = filter.b_end as usize;
+    filter.buffer[end..end + len as usize].copy_from_slice(&input[..len as usize]);
 
     filter.b_end += len;
-    filter.in_used += i64::from(len);
+    data.input_frames_used += i64::from(len / channels);
 
-    if filter.in_used == filter.in_count
+    if data.input_frames_used == data.input_frames
         && filter.b_end - filter.b_current < 2 * half_filter_chan_len
         && data.end_of_input
     {
