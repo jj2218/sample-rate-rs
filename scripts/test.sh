@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# `just test`: the codec tests in five configurations: runtime AVX2 dispatch (the whole
+# `just test`: the codec tests in these configurations: runtime AVX2 dispatch (the whole
 # workspace), the portable path (the runtime dispatch compiled out), SSE4.1 (the lib tests of
-# crates with an SSE4.1 `cfg!` branch), no default features (crates with features), and no
+# crates with an SSE4.1 `cfg` branch), no default features (crates with features), and no
 # intrinsics (the baseline SSE2 kernels' portable bodies: AMR-NB's vectors, LC3's tests). Each
 # configuration builds once (`--no-run`, the builds in parallel, separate target dirs); then
 # every test binary of every configuration runs at once, from its package directory as cargo
@@ -24,23 +24,26 @@ trap 'rm -rf "$logs"' EXIT
 # own tests pin the C oracle on that target
 pkgs=$({ codecs; for c in crates/*-sys/tests/oracle.rs; do [ -e "$c" ] && basename "$(dirname "$(dirname "$c")")"; done; } | p_args)
 # --cfg portable only changes crates with a runtime dispatch: the rest would run twice
-simd=$(for c in $(grep -ls is_x86_feature_detected crates/*/src/simd.rs); do c=${c#crates/}; printf -- '-p %s ' "${c%%/*}"; done)
+simd=$(for c in $(grep -ls "not(portable)" crates/*/src/simd.rs); do c=${c#crates/}; printf -- '-p %s ' "${c%%/*}"; done)
 # --cfg oracle: the C-oracle unit tests in src/ (out of a published `.crate`: package-test.sh)
 configs=("dispatch|--cfg oracle|target|--workspace")
 [ -z "$simd" ] || configs+=("portable|--cfg oracle --cfg portable|target/portable|$simd")
-# a `cfg!(target_feature = "sse4.1")` branch is otherwise compiled out on x86-64: its lib tests
+# a `cfg(target_feature = "sse4.1")` branch is otherwise compiled out on x86-64: its lib tests
 sse41=$(grep -rl 'target_feature = "sse4' crates/*/src 2>/dev/null | cut -d/ -f2 | sort -u | sed 's/^/-p /')
 grep -qw sse4_1 /proc/cpuinfo 2>/dev/null || { [ -z "$sse41" ] || echo "test: no SSE4.1 here: its configuration skipped"; sse41=""; }  # SIGILL
 [ -z "$sse41" ] || configs+=("sse41|--cfg oracle -C target-feature=+sse4.1|target/sse41|--lib $(echo $sse41)")
 # no AVX2 here (x86-64): the dispatch configuration runs the portable paths a second time
 [ "${TARGET:-}" = aarch64 ] || [ "$(uname -m)" != x86_64 ] || grep -qw avx2 /proc/cpuinfo 2>/dev/null \
     || echo "test: no AVX2 here: the dispatch configuration runs the portable paths (AVX2 copies untested)"
-# no cargo features. sample-rate: no sinc tables, the converters `new` refuses skipped; AMR-WB: no
-# AVX2 detection, so what the shipped build runs on a CPU without it (AMR-NB's is `portable`'s
-# code, instruction for instruction; LC3's own square root is tested in `noint-lc3`)
-nofeat=$(featured | grep -vxE 'amr-nb|lc3' | p_args)
+# the shipped build on a CPU without AVX2 (AMR-NB's is `portable`'s code, instruction for instruction)
+[ ! -d crates/amr-wb ] || configs+=("noavx2|--cfg oracle --cfg no_avx2|target/noavx2|-p amr-wb")
+# no cargo features. sample-rate: no sinc tables, the converters `new` refuses skipped; vorbis-enc:
+# the lib tests, its own square root in the streams compared with the C's (AMR's `std` does nothing; LC3's own square root is tested in `noint-lc3`)
+nofeat=$(featured | grep -vxE 'amr-nb|amr-wb|lc3' | p_args)
 [ -z "$nofeat" ] || configs+=("nofeat|--cfg oracle|target/nofeat|--no-default-features $nofeat")
 # --cfg no_intrinsics: AMR-NB's vectors (release), LC3's tests
+# sample-rate without std but with the sinc tables: no polyphase tables, its own rounding
+[ ! -d crates/sample-rate ] || configs+=("nostd-lsr|--cfg oracle|target/nostd-lsr|--no-default-features --features sinc-best,sinc-medium,sinc-fastest -p sample-rate")
 noint="--cfg oracle --cfg portable --cfg no_intrinsics"
 [ ! -d crates/amr-nb ] || configs+=("noint|$noint|target/noint|--release -p amr-nb --test conformance")
 [ ! -d crates/lc3 ] || configs+=("noint-lc3|$noint|target/noint|--no-default-features -p lc3")

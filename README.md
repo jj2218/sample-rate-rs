@@ -1,7 +1,7 @@
 # sample-rate-rs
 
-Sample rate conversion in pure Rust: a port of libsamplerate 0.2.2 (Secret Rabbit Code) whose
-output is bit for bit the C's.
+Audio sample rate conversion (resampling) in pure Rust, no C compiler or CMake: a port of
+libsamplerate 0.2.2 (Secret Rabbit Code) whose output is bit for bit the C's.
 
 ```sh
 cargo add sample-rate

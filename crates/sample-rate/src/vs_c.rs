@@ -384,7 +384,7 @@ fn sinc_process() {
         assert!(h[i] > 0, "sinc path {what} never reached: {h:?}");
     }
     assert!(
-        h[Hit::PolyBlocks] > 0,
+        h[Hit::PolyBlocks] > 0 || cfg!(not(feature = "std")), // the tables need `std`
         "the polyphase kernel never ran: {h:?}"
     );
     assert!(
@@ -392,7 +392,7 @@ fn sinc_process() {
         "a fall onto 1/256 before the buffer never reached: {h:?}"
     );
     // the dispatch picks the AVX2 kernel wherever the CPU has it (6 mutants hid without this)
-    #[cfg(all(target_arch = "x86_64", not(portable)))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
     if std::arch::is_x86_feature_detected!("avx2") {
         for (i, what) in [
             (Hit::Avx2Blocks, "AVX2"),

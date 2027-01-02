@@ -9,6 +9,8 @@ first_codec() { codecs | head -1; }
 featured() { local c; for c in $(codecs); do grep -q '^\[features\]' "crates/$c/Cargo.toml" && echo "$c"; done; true; }
 # The codecs that are `no_std` without their `std` feature (lint builds them for targets without std).
 no_std() { local c; for c in $(codecs); do grep -q '^std = \[\]' "crates/$c/Cargo.toml" && echo "$c"; done; true; }
+# The codecs whose bench can run on generated speech, without the 3GPP downloads.
+generated() { local c; for c in $(codecs); do grep -q 'not(generated_input)' "crates/$c/Cargo.toml" && echo "$c"; done; true; }
 # The attribution: `trailer MSG` prints MSG with the commit trailer once (agents often end the
 # message with it already: 89 of 299 commits had two); FOOTER ends a PR body.
 TRAILER="Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>"
@@ -55,11 +57,22 @@ by_side() {
     case ${BENCH:-} in "" | dec | enc) ;; *) echo "$(basename "$1" .sh): BENCH=dec|enc|all" >&2; exit 1 ;; esac
 }
 # Builds crate $1's `codec` bench (the caller's RUSTFLAGS and CARGO_TARGET_DIR) and prints its
-# executable, absolute (cargo prints it relative to the current directory); nothing if the build
-# failed (callers test it with -x, and print their own message).
+# executable, absolute (cargo prints it relative to the current directory); nothing but cargo's
+# last lines on stderr if the build failed (callers test it with -x, and print their own message).
+# BENCH_INPUT=generated (`generated`'s codecs): on generated speech, built without the 3GPP
+# oracle (`--cfg generated_input`).
 bench_exe() {
-    local exe
-    exe=$(cargo bench -p "$1" --bench codec --no-run 2>&1 | sed -n 's/.*Executable .*(\(.*\)).*/\1/p' | tail -1)
-    [ -n "$exe" ] || return 0
+    local exe out
+    if [ "${BENCH_INPUT:-}" = generated ]; then
+        generated | grep -x "$1" >/dev/null \
+            || { echo "bench: $1 has no generated input (BENCH_INPUT: amr-nb, amr-wb)" >&2; return 0; }
+        local -x RUSTFLAGS="${RUSTFLAGS:-} --cfg generated_input" \
+            CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/generated"
+    elif [ -n "${BENCH_INPUT:-}" ]; then
+        echo "bench: unknown BENCH_INPUT '$BENCH_INPUT' (generated; unset: the 3GPP vectors)" >&2; return 0
+    fi
+    out=$(cargo bench -p "$1" --bench codec --no-run 2>&1) || true
+    exe=$(sed -n 's/.*Executable .*(\(.*\)).*/\1/p' <<<"$out" | tail -1)
+    [ -n "$exe" ] || { tail -20 <<<"$out" >&2; return 0; }
     case $exe in /*) echo "$exe" ;; *) echo "$PWD/$exe" ;; esac
 }

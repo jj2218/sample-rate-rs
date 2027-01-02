@@ -17,7 +17,7 @@ scan() { tr '\n' '\0' <<<"$text" | xargs -0 grep -nE "$1" -- 2>/dev/null | head 
 
 out=$(
   # Development-only paths and downloads.
-  grep -E '^(CLAUDE\.md|\.claude/|\.devcontainer/|docs/(FLAGS|ideas|structure|porting)\.md|docs/spikes/|spikes/|ship/|\.cache/|fuzz/([^/]+/)?(artifacts|corpus)/|scripts/(doctor|ship|check|commit|park|pr|gap|mutants|released|semver)\.sh|scripts/(overlay|strip_c)\.py)' <<<"$files" \
+  grep -E '^(CLAUDE\.md|\.claude/|\.devcontainer/|docs/(FLAGS|LOG|ideas|structure|porting)\.md|docs/spikes/|spikes/|ship/|\.cache/|fuzz/([^/]+/)?(artifacts|corpus)/|scripts/(doctor|ship|check|commit|park|pr|gap|mutants|nostd|released|semver)\.sh|scripts/nostd/|scripts/(overlay|strip_c)\.py)' <<<"$files" \
     | sed 's/^/development-only path: /' || true
   # Vectors, archives, C++ (opencore's sources are .cpp).
   grep -iE '\.(inp|cod|out|zip|tar|gz|tgz|xz|cpp|cc|wav|pdf)$' <<<"$files" | sed 's/^/vector, audio item, archive, spec or C++ file: /' || true
@@ -25,7 +25,7 @@ out=$(
   for f in $(grep -E '\.[ch]$' <<<"$files" || true); do
     head -1 "$f" | grep -qE 'Our own (shim|tool)' || echo "C file that isn't one of our shims or tools: $f"
   done
-  scan 'CLAUDE\.md|\.claude/|docs/(FLAGS|ideas|structure|porting)\.md|spikes/|just doctor|doctor\.sh' \
+  scan 'CLAUDE\.md|\.claude/|docs/(FLAGS|LOG|ideas|structure|porting)\.md|spikes/|just doctor|doctor\.sh' \
     | sed 's/^/reference to an unexported file: /'
   scan 'PacketVideo|Organizational Partners|Google LLC' | sed 's/^/third-party copyright outside NOTICE: /'
   # Every `just <recipe>` the docs and sources mention exists.

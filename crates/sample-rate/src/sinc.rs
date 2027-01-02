@@ -8,6 +8,8 @@ use crate::{
     Common, ConverterType, Data, Error, Hit, SRC_MAX_RATIO, hit, is_bad_src_ratio, lrint, ramp,
     split_index,
 };
+use alloc::{vec, vec::Vec};
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 /// `SHIFT_BITS`: the filter index's fixed-point fraction bits.
@@ -54,36 +56,29 @@ fn int_div_ceil(divident: i32, divisor: i32) -> i32 {
 }
 
 /// Each sinc converter's [`Polyphase`] table, built on first use.
-#[cfg_attr(
-    not(any(
-        feature = "sinc-best",
-        feature = "sinc-medium",
-        feature = "sinc-fastest"
-    )),
-    allow(dead_code)
-)]
+#[cfg(feature = "std")]
 static POLYPHASE: [OnceLock<Polyphase>; 3] = [const { OnceLock::new() }; 3];
 
-/// The converter's coefficient table, increment and polyphase slot, if compiled in.
-fn coeffs(converter: ConverterType) -> Option<(&'static [f32], i32, &'static OnceLock<Polyphase>)> {
+/// The converter's coefficient table, increment and place in `POLYPHASE`, if compiled in.
+fn coeffs(converter: ConverterType) -> Option<(&'static [f32], i32, usize)> {
     match converter {
         #[cfg(feature = "sinc-fastest")]
         ConverterType::SincFastest => Some((
             &crate::fastest_coeffs::COEFFS,
             crate::fastest_coeffs::INCREMENT,
-            &POLYPHASE[2],
+            2,
         )),
         #[cfg(feature = "sinc-medium")]
         ConverterType::SincMediumQuality => Some((
             &crate::mid_qual_coeffs::COEFFS,
             crate::mid_qual_coeffs::INCREMENT,
-            &POLYPHASE[1],
+            1,
         )),
         #[cfg(feature = "sinc-best")]
         ConverterType::SincBestQuality => Some((
             &crate::high_qual_coeffs::COEFFS,
             crate::high_qual_coeffs::INCREMENT,
-            &POLYPHASE[0],
+            0,
         )),
         _ => None,
     }
@@ -107,6 +102,7 @@ pub(crate) struct Polyphase {
 
 impl Polyphase {
     /// The table of `coeffs` for filter increment `increment`.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn new(coeffs: &[f32], increment: usize) -> Self {
         // `i * recip / 2^40` exceeds `i / increment` by less than `i / 2^40`, below the
         // `1 / increment` from it to the next integer while `i < 2^40 / increment`. Every
@@ -130,11 +126,17 @@ impl Polyphase {
         }
     }
 
-    /// The filter's table, built on first use.
-    pub fn of(filter: &Filter) -> &'static Self {
-        filter
-            .polyphase
-            .get_or_init(|| Self::new(filter.coeffs, filter.index_inc as usize))
+    /// The filter's table, built on first use. None without `std`: `core` has no lock to share one
+    /// under, and a copy per converter costs memory that such targets lack; the kernels for any
+    /// ratio give the same output.
+    #[cfg(feature = "std")]
+    pub fn of(filter: &Filter) -> Option<&'static Self> {
+        let new = || Self::new(filter.coeffs, filter.index_inc as usize);
+        Some(POLYPHASE[filter.polyphase].get_or_init(new))
+    }
+    #[cfg(not(feature = "std"))]
+    pub fn of(_: &Filter) -> Option<&'static Self> {
+        None
     }
 
     /// The coefficients `coeffs[i - k * increment]` and `coeffs[i + 1 - k * increment]`, `k =
@@ -164,8 +166,10 @@ pub(crate) struct Filter {
     pub coeff_half_len: i32,
     pub index_inc: i32,
     pub coeffs: &'static [f32],
-    /// The coefficients' [`Polyphase`] table (built in `Resampler::new`, or on first use).
-    pub polyphase: &'static OnceLock<Polyphase>,
+    /// The place in `POLYPHASE` of the coefficients' [`Polyphase`] table (built in
+    /// `Resampler::new`, or on first use).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub polyphase: usize,
     pub b_current: i32,
     pub b_end: i32,
     pub b_real_end: i32,
@@ -292,19 +296,43 @@ impl Kernel for Poly {
             let ((c0, c1), fraction) = (self.0.taps(f, n), fp_to_double(f));
             let c = c0.as_chunks::<B>().0.iter().zip(c1.as_chunks::<B>().0);
             c.map(move |(c0, c1)| -> [f64; B] {
-                let d: [f32; B] = std::array::from_fn(|k| c1[k] - c0[k]);
-                std::array::from_fn(|k| f64::from(c0[k]) + fraction * f64::from(d[k]))
+                let d: [f32; B] = core::array::from_fn(|k| c1[k] - c0[k]);
+                core::array::from_fn(|k| f64::from(c0[k]) + fraction * f64::from(d[k]))
             })
         };
         let xl = lx[..n * CH].chunks_exact(B * CH);
         let xr = rx[rx.len() - n * CH..].chunks_exact(B * CH).rev();
+        let taps = coeffs(fl).zip(coeffs(fr)).zip(xl.zip(xr));
+        if CH == 6 {
+            // Each half's sums as pairs (the vector width of SSE2 and NEON): at this count LLVM
+            // leaves the loops below scalar, on aarch64 at more instructions than without the
+            // table. The array's shape matters: `[f64; 6]` walked in pairs stays scalar too.
+            type Sums = [[f64; 2]; 3];
+            let pairs = |s: &[f64]| -> Sums { core::array::from_fn(|p| [s[2 * p], s[2 * p + 1]]) };
+            let add = |sums: &mut Sums, k: f64, x: &[f32]| {
+                for (s, x) in sums.iter_mut().zip(x.as_chunks::<2>().0) {
+                    *s = [s[0] + k * f64::from(x[0]), s[1] + k * f64::from(x[1])];
+                }
+            };
+            let (mut sl, mut sr) = (pairs(left), pairs(right));
+            for ((cl, cr), (xl, xr)) in taps {
+                for k in 0..B {
+                    add(&mut sl, cl[k], &xl[k * CH..][..CH]);
+                    add(&mut sr, cr[k], &xr[(B - 1 - k) * CH..][..CH]);
+                }
+            }
+            left.copy_from_slice(sl.as_flattened());
+            right.copy_from_slice(sr.as_flattened());
+            hit(Hit::PolyBlocks);
+            return n;
+        }
         // per channel left and right, in registers
-        let mut sums: [[f64; 2]; CH] = std::array::from_fn(|c| [left[c], right[c]]);
-        for ((cl, cr), (xl, xr)) in coeffs(fl).zip(coeffs(fr)).zip(xl.zip(xr)) {
+        let mut sums: [[f64; 2]; CH] = core::array::from_fn(|c| [left[c], right[c]]);
+        for ((cl, cr), (xl, xr)) in taps {
             if CH == 1 {
                 // the products first: they vectorise
-                let pl: [f64; B] = std::array::from_fn(|k| cl[k] * f64::from(xl[k]));
-                let pr: [f64; B] = std::array::from_fn(|k| cr[k] * f64::from(xr[B - 1 - k]));
+                let pl: [f64; B] = core::array::from_fn(|k| cl[k] * f64::from(xl[k]));
+                let pr: [f64; B] = core::array::from_fn(|k| cr[k] * f64::from(xr[B - 1 - k]));
                 for (pl, pr) in pl.iter().zip(&pr) {
                     sums[0][0] += pl;
                     sums[0][1] += pr;

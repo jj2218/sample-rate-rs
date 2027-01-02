@@ -1,33 +1,43 @@
 //! Runtime CPU dispatch and the AVX2 sinc tap kernel: the only shipped module allowed to use
 //! `unsafe` (the cfg(test) C oracle `vs_c` aside).
 //!
-//! Each sinc layout's process loop (`sinc::vari_process`) has a portable copy and an AVX2 copy
-//! of the same source (`#[target_feature(enable = "avx2")]`), picked per call from
-//! `is_x86_feature_detected!` (std caches the answer). Two vector tap kernels: [`Avx2`] (any
-//! ratio) and [`Avx2Poly`] (ratio >= 1, the [`Polyphase`] table); both cover layouts 1, 2, 4 and 6.
-//! In the AVX2 copy 8 channels run the safe [`Poly`] (ratio >= 1) or the scalar loop, any other
-//! count the scalar loop. Each vector kernel computes four
-//! taps' products per vector, exactly as the C computes each (the
-//! f32 coefficient difference, the f64 interpolation and product: separate multiplies and adds,
-//! no FMA), and adds them to each half's sum one at a time in the C's order: the lanes hold the
-//! independent sums (left, right; per channel), never parts of one. `--cfg portable` compiles
-//! the dispatch out (`just test` runs both paths); the portable copy is the contract.
+//! Each sinc layout's process loop (`sinc::vari_process`) has a portable copy and an AVX2 copy of
+//! the same source (`#[target_feature(enable = "avx2")]`), picked per call from `avx2()` (`cpuid`,
+//! asked once and kept; `core` only, so `no_std` builds have it too). Two vector tap kernels:
+//! [`Avx2`] (any ratio) and [`Avx2Poly`] (ratio >= 1, the [`Polyphase`] table); both cover layouts
+//! 1, 2, 4 and 6. In the AVX2 copy 8 channels run the safe [`Poly`] (ratio >= 1) or the scalar
+//! loop, any other count the scalar loop. Each vector kernel computes four taps' products per
+//! vector, exactly as the C computes each (the f32 coefficient difference, the f64 interpolation
+//! and product: separate multiplies and adds, no FMA), and adds them to each half's sum one at a
+//! time in the C's order: the lanes hold the independent sums (left, right; per channel), never
+//! parts of one. `--cfg portable` compiles the dispatch out (`just test` runs both paths); the
+//! portable copy is the contract.
 #![allow(unsafe_code)] // the approved scope: the #[target_feature] copies and the AVX2 kernel
 
 use crate::sinc::{Filter, Poly, Polyphase, Portable, vari_process};
-#[cfg(all(target_arch = "x86_64", not(portable)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 use crate::sinc::{Kernel, SHIFT_BITS, fp_to_double};
 use crate::{Common, Data, Error};
 
+/// The layout (`CH`) that converts `channels`: the count itself where it has its own copy, which
+/// reads the [`Polyphase`] table; 0, the copy for any count, which doesn't. `Resampler::new` builds
+/// the table by it, [`sinc_vari_process`] picks the copy by it: a count missing here is slower, but
+/// never allocates in `process`.
+pub(crate) fn layout(channels: i32) -> i32 {
+    match channels {
+        1 | 2 | 4 | 6 | 8 => channels,
+        _ => 0,
+    }
+}
+
 /// `sinc_mono_vari_process` … `sinc_multichan_vari_process`: [`crate::sinc::vari_process`],
-/// one copy per common layout (1, 2, 4, 6, 8 channels; any other count), on the best
-/// instruction set here.
+/// one copy per [`layout`], on the best instruction set here.
 pub(crate) fn sinc_vari_process(
     st: &mut Common,
     filter: &mut Filter,
     data: &mut Data<'_>,
 ) -> Result<(), Error> {
-    match st.channels {
+    match layout(st.channels) {
         1 => dispatch::<1>(st, filter, data),
         2 => dispatch::<2>(st, filter, data),
         4 => dispatch::<4>(st, filter, data),
@@ -47,8 +57,10 @@ fn dispatch<const CH: usize>(
     // Ratio >= 1 at both ends of the call (a ramp's lie between them): every increment is the
     // filter's whole one, the polyphase kernels' case (they check, per frame).
     let poly = (CH != 0 && st.last_ratio >= 1.0 && data.src_ratio >= 1.0)
-        .then(|| Poly(Polyphase::of(filter)));
-    #[cfg(all(target_arch = "x86_64", not(portable)))]
+        .then(|| Polyphase::of(filter))
+        .flatten()
+        .map(Poly);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
     if let Some(k) = Avx2::detect() {
         #[target_feature(enable = "avx2")]
         fn avx2_copy<const CH: usize, K: Kernel>(
@@ -74,21 +86,70 @@ fn dispatch<const CH: usize>(
     }
 }
 
+/// Whether the AVX2 copies may run on this CPU: the build enables AVX2, or [`detect_avx2`] found
+/// it (asked once, the answer kept). `--cfg no_avx2`: never, as on a CPU without it.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
+#[inline(always)]
+fn avx2() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    /// 0: not asked yet, 1: no, 2: yes. First calls that race store the same answer.
+    static AVX2: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn ask() -> bool {
+        let yes = detect_avx2();
+        AVX2.store(1 + u8::from(yes), Relaxed);
+        yes
+    }
+    if cfg!(no_avx2) {
+        return false;
+    }
+    cfg!(target_feature = "avx2")
+        || match AVX2.load(Relaxed) {
+            0 => ask(),
+            known => known == 2,
+        }
+}
+
+/// `is_x86_feature_detected!("avx2")`, which only `std` has: the CPU has AVX2 and the system
+/// saves the 256-bit registers. No under SGX and Miri (`cpuid` is not to be trusted, not there).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
+#[allow(unused_unsafe)] // `__cpuid` is a safe function in newer Rust
+fn detect_avx2() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    /// Leaf 1, ecx: OSXSAVE (the system set `xgetbv` up) and AVX.
+    const OSXSAVE_AVX: u32 = 1 << 27 | 1 << 28;
+    /// Leaf 7, ebx.
+    const AVX2: u32 = 1 << 5;
+    /// XCR0: the system saves the SSE and the AVX registers.
+    const XMM_YMM: u64 = 0b110;
+    if cfg!(any(target_env = "sgx", miri)) {
+        return false;
+    }
+    // SAFETY: every x86-64 CPU has `cpuid`; leaf 7 is read only where leaf 0 reports it, and
+    // `xgetbv` runs only where OSXSAVE says it may.
+    unsafe {
+        __cpuid(0).eax >= 7
+            && __cpuid(1).ecx & OSXSAVE_AVX == OSXSAVE_AVX
+            && _xgetbv(0) & XMM_YMM == XMM_YMM
+            && __cpuid_count(7, 0).ebx & AVX2 != 0
+    }
+}
+
 /// Proof that this CPU has AVX2: only [`Avx2::detect`] makes one.
-#[cfg(all(target_arch = "x86_64", not(portable)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 #[derive(Clone, Copy)]
 pub(crate) struct Avx2(());
 
-#[cfg(all(target_arch = "x86_64", not(portable)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 impl Avx2 {
     #[inline(always)]
     fn detect() -> Option<Self> {
-        std::arch::is_x86_feature_detected!("avx2").then_some(Self(()))
+        avx2().then_some(Self(()))
     }
 }
 
 /// The AVX2 kernel: each tap's coefficient pair loaded from its filter index (any increment).
-#[cfg(all(target_arch = "x86_64", not(portable)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 impl Kernel for Avx2 {
     #[inline(always)]
     fn taps<const CH: usize>(
@@ -118,11 +179,11 @@ impl Kernel for Avx2 {
 
 /// The polyphase kernel ([`Polyphase`]): a half's coefficients are consecutive floats, loaded
 /// four at a time, one fraction per half.
-#[cfg(all(target_arch = "x86_64", not(portable)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 #[derive(Clone, Copy)]
 struct Avx2Poly(Avx2, &'static Polyphase);
 
-#[cfg(all(target_arch = "x86_64", not(portable)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 impl Kernel for Avx2Poly {
     #[inline(always)]
     fn taps<const CH: usize>(
@@ -159,9 +220,9 @@ impl Kernel for Avx2Poly {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(portable)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 mod avx2 {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
 
     // Safe unaligned loads and stores: the array is the vector's width.
     #[target_feature(enable = "avx2")]
@@ -606,9 +667,19 @@ mod avx2 {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64", not(portable)))]
+#[cfg(all(test, target_arch = "x86_64", target_feature = "sse2", not(portable)))]
 mod tests {
     use super::*;
+
+    /// Twice: asked, then kept. Miri has no `cpuid`: there only what the build enables counts.
+    #[test]
+    fn avx2_is_what_std_detects() {
+        let std = std::arch::is_x86_feature_detected!("avx2");
+        assert!(cfg!(miri) || super::detect_avx2() == std);
+        for _ in 0..2 {
+            assert_eq!(super::avx2(), std && !cfg!(no_avx2));
+        }
+    }
 
     /// Both AVX2 kernels run where the CPU has AVX2 and do 4 * (m / 4) taps of each half for
     /// every vector layout, summing exactly as the scalar chain: the gather kernel at an
@@ -701,6 +772,7 @@ mod tests {
                 let before = hits();
                 let _ = r.process(&x, &mut out, *last, false).unwrap();
                 let after = hits();
+                let poly = poly && cfg!(feature = "std"); // the tables need it
                 let (gather, polyphase) = (after[0] - before[0], after[1] - before[1]);
                 let ctx = format!(
                     "{conv:?} {ch} ch ratios {ratios:?}: gather {gather}, poly {polyphase}"

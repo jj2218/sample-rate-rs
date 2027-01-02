@@ -1,5 +1,5 @@
-//! Audio sample rate conversion (resampling) in pure Rust: a port of libsamplerate (Secret Rabbit
-//! Code), bit-exact with the C; sinc, linear and zero-order-hold converters.
+//! Audio sample rate conversion (resampling) in pure Rust, no C or CMake: a port of libsamplerate
+//! (Secret Rabbit Code), bit-exact with the C; sinc, linear and zero-order-hold converters.
 //!
 //! Ported from libsamplerate 0.2.2 (BSD-2, see NOTICE), its output bit for bit the C's (built
 //! without `-ffast-math` and without floating-point contraction, the operation order its source
@@ -33,6 +33,15 @@
 //! Where the API differs from the C's: input is whole frames ([`Error::PartialFrame`]); input
 //! after the end of a stream is an error ([`Error::Ended`]) until a reset; errors carry their
 //! detail; NaN ratios are refused.
+//!
+//! `no_std` (with `alloc`) without the default feature `std`, the output the same. `std` adds the
+//! sinc converters' polyphase tables (see [`Resampler::new`]), which speed up ratios of 1 and more.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+#[cfg(any(feature = "std", fuzzing))]
+extern crate std;
 
 // x87 floats (32-bit x86 without SSE2) round every operation to 80 bits first: the output is
 // then not libsamplerate's.
@@ -61,7 +70,8 @@ mod vs_c;
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
-use std::fmt;
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::fmt;
 
 /// The special cases the tests (and the fuzz targets: cargo-fuzz sets `cfg(fuzzing)`) count
 /// reaching (`hit`), so a test can assert its inputs reach each one.
@@ -103,12 +113,18 @@ pub(crate) enum Hit {
     /// waits for the next read).
     ReadPending,
     /// simd: the AVX2 kernel did blocks (the dispatch picked it).
-    #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2", not(portable))),
+        allow(dead_code)
+    )]
     Avx2Blocks,
     /// simd: the polyphase kernel did blocks.
     PolyBlocks,
     /// simd: the 4/6-channel lanes did blocks (either kernel).
-    #[cfg_attr(not(all(target_arch = "x86_64", not(portable))), allow(dead_code))]
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2", not(portable))),
+        allow(dead_code)
+    )]
     LanesBlocks,
     /// Not a case: the number of them (new cases go above).
     #[cfg(any(test, fuzzing))]
@@ -122,7 +138,7 @@ impl Hit {
 }
 
 #[cfg(any(test, fuzzing))]
-thread_local! {
+std::thread_local! {
     /// How often each [`Hit`] was reached. Per thread: tests running in parallel don't count
     /// for each other.
     pub(crate) static HITS: [std::cell::Cell<usize>; Hit::COUNT] = Default::default();
@@ -351,7 +367,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// What one call consumed and produced, in frames (one sample per channel).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -387,17 +403,27 @@ const TWO_POW_51: f64 = (1u64 << 51) as f64;
 /// (+0 for -0.3): the callers can't tell (`lrint`'s integer, `fmod_one` adds +0).
 #[inline]
 fn rint(x: f64) -> f64 {
-    if cfg!(any(target_arch = "aarch64", target_feature = "sse4.1")) {
-        return x.round_ties_even();
+    #[cfg(all(
+        feature = "std", // `core` has no `round_ties_even`
+        any(target_arch = "aarch64", target_feature = "sse4.1")
+    ))]
+    {
+        x.round_ties_even()
     }
-    const MAGIC: f64 = 1.5 * (1u64 << 52) as f64;
-    const TWO_52: f64 = (1u64 << 52) as f64;
-    if x.abs() < TWO_POW_51 {
-        (x + MAGIC) - MAGIC
-    } else if x.abs() < TWO_52 {
-        ((x.abs() + TWO_52) - TWO_52).copysign(x)
-    } else {
-        x
+    #[cfg(not(all(
+        feature = "std",
+        any(target_arch = "aarch64", target_feature = "sse4.1")
+    )))]
+    {
+        const MAGIC: f64 = 1.5 * (1u64 << 52) as f64;
+        const TWO_52: f64 = (1u64 << 52) as f64;
+        if x.abs() < TWO_POW_51 {
+            (x + MAGIC) - MAGIC
+        } else if x.abs() < TWO_52 {
+            ((x.abs() + TWO_52) - TWO_52).copysign(x)
+        } else {
+            x
+        }
     }
 }
 
@@ -493,9 +519,10 @@ impl Resampler {
     /// A converter for `channels` interleaved channels (`src_new`). Its state grows with the
     /// channel count, as the C's: 4 bytes per channel for linear and ZOH (8 GiB at `i32::MAX`
     /// channels), and a sinc converter's (at most 128 channels) delay line: best 439 KB, medium 140
-    /// KB, fastest 59 KB per channel. The first sinc converter of each type in a process also
-    /// builds a polyphase copy of its table, shared and kept for the process (best: ~4 ms and 1.36
-    /// MB once; medium, fastest: less), so that [`process`](Self::process) never allocates.
+    /// KB, fastest 59 KB per channel. With `std`, the first sinc converter of each type with 1, 2,
+    /// 4, 6 or 8 channels in a process also builds a polyphase copy of its table, shared and kept
+    /// for the process (best: ~4 ms and 1.36 MB once; medium, fastest: less), so that
+    /// [`process`](Self::process) never allocates.
     ///
     /// # Errors
     ///
@@ -504,7 +531,9 @@ impl Resampler {
     /// [`Error::BadChannelCount`] for more than 128 channels on a sinc converter.
     pub fn new(converter: ConverterType, channels: usize) -> Result<Self, Error> {
         let s = Self::without_table(converter, channels)?;
-        if let Kind::Sinc(f) = &s.kind {
+        if let Kind::Sinc(f) = &s.kind
+            && simd::layout(s.c.channels) != 0
+        {
             sinc::Polyphase::of(f); // here, so that `process` never allocates, as the C's
         }
         Ok(s)
@@ -562,6 +591,14 @@ impl Resampler {
     /// }
     /// # Ok::<(), sample_rate::Error>(())
     /// ```
+    ///
+    /// Keep the input a call did not use (`input_frames_used`) for the next one. A sinc converter
+    /// takes in all it has room for, not what the output needs: up to 109,000 frames (best
+    /// quality), 35,000 (medium) or 15,000 (fastest). A player that steers its ratio by the length
+    /// of its input queue must offer only what the block needs, `output frames / ratio` and one
+    /// more, or use [`CallbackResampler`], which asks for input as it needs it.
+    ///
+    /// With zero-order hold a stream in blocks can end a frame short of [`convert`]'s.
     ///
     /// `end_of_input`: no input follows, so a sinc converter flushes its delay line (linear and
     /// ZOH keep none); call again with the input not yet used, then with empty input until no
@@ -699,7 +736,12 @@ pub fn convert_into(
 /// `usize::MAX`.
 #[must_use]
 pub fn output_frames_max(input_frames: usize, ratio: f64) -> usize {
-    ((input_frames as f64 * ratio).ceil() as usize).saturating_add(2)
+    let x = input_frames as f64 * ratio;
+    // `ceil` (not in `core`): the cast truncates, saturates, and takes NaN to 0
+    let whole = x as usize;
+    whole
+        .saturating_add(usize::from((whole as f64) < x))
+        .saturating_add(2)
 }
 
 /// Converts the whole interleaved `input`, `channels` channels at `from_rate`, to `to_rate`
@@ -853,7 +895,7 @@ impl<F: FnMut(&mut Vec<f32>)> CallbackResampler<F> {
         while made < frames {
             if self.used == self.buf.len() {
                 // Taken: a panic in the callback leaves nothing pending.
-                let mut fill = std::mem::take(&mut self.buf);
+                let mut fill = core::mem::take(&mut self.buf);
                 self.used = 0;
                 fill.clear();
                 (self.callback)(&mut fill);

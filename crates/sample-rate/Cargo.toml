@@ -1,9 +1,9 @@
 [package]
 name = "sample-rate"
-version = "0.1.4"
-description = "Audio sample rate conversion (resampling) in pure Rust: a port of libsamplerate (Secret Rabbit Code), bit-exact with the C; sinc, linear and zero-order-hold converters"
-keywords = ["resampler", "samplerate", "libsamplerate", "audio-resampling", "sinc"]
-categories = ["multimedia::audio", "algorithms"]
+version = "0.1.5"
+description = "Audio sample rate conversion (resampling) in pure Rust, no C or CMake: a port of libsamplerate (Secret Rabbit Code), bit-exact with the C; sinc, linear and zero-order-hold converters"
+keywords = ["resampler", "resampling", "audio-resampling", "samplerate", "libsamplerate"]
+categories = ["multimedia::audio", "algorithms", "no-std"]
 readme = "README.md"
 # The spike test and the benches need the C oracle (a dev-only path crate): not packaged; the
 # oracle-free tests (upstream's, robust) are, for packagers' `cargo test`.
@@ -17,13 +17,16 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["sinc-best", "sinc-medium", "sinc-fastest"]
+default = ["std", "sinc-best", "sinc-medium", "sinc-fastest"]
 # Each sinc converter's coefficient table (best 1.4 MB, medium 90 KB, fastest 10 KB in the
 # binary); without it, the constructors return `Error::ConverterNotCompiled` for that converter, as the
 # C built without it does.
 sinc-best = []
 sinc-medium = []
 sinc-fastest = []
+# The process-wide polyphase tables (ratios of 1 and more: faster) and the platform's rounding
+# instruction. Without it the crate is `no_std` (it needs `alloc`), its output the same.
+std = []
 
 [dev-dependencies]
 libsamplerate-sys = { path = "../libsamplerate-sys" }

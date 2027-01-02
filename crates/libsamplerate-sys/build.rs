@@ -5,10 +5,11 @@
 //! in the development repository): x86-64 -O0…-O3 and aarch64 uncontracted give the
 //! same 60 hashes; `tests/oracle.rs` pins them.
 //!
-//! On x86-64 two more copies, the speed bar, each linked into one relocatable object whose only
-//! globals are its public API renamed `<prefix>_src_*` (`objcopy`): `deb`, Debian's flags (`-O2
-//! -g -fstack-protector-strong -Wformat -D_FORTIFY_SOURCE=2`, what distro users link), and `v3`,
-//! `-O3 -march=x86-64-v3` (the fastest C; contracted, so not exact).
+//! On x86-64 and aarch64 two more copies, the speed bar, each linked into one relocatable object
+//! whose only globals are its public API renamed `<prefix>_src_*` (`objcopy`): `deb`, Debian's
+//! flags (`-O2 -g -fstack-protector-strong -Wformat -D_FORTIFY_SOURCE=2`, what distro users
+//! link), and `v3`, the fastest C: `-O3 -march=x86-64-v3`, on aarch64 `-O3` (NEON and FMA are its
+//! baseline). Contracted, so not exact: `v3`, and on aarch64 `deb` too.
 use std::path::Path;
 
 #[allow(dead_code)] // each build uses a part
@@ -69,9 +70,10 @@ fn main() {
         "libsamplerate not found at {}: run `just libsamplerate`",
         root.display()
     );
-    // (on every target: `speed_copy` runs on x86-64 only)
+    // (on every target: `speed_copy` runs on x86-64 and aarch64 only)
     println!("cargo::rustc-check-cfg=cfg(lsr_deb, lsr_v3)");
-    let x86 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let x86 = arch == "x86_64";
     let mut b = build(&root);
     b.file("src/shim.c")
         .opt_level(3)
@@ -82,7 +84,7 @@ fn main() {
     }
     assert_strict(&b);
     b.compile("samplerate");
-    if x86 {
+    if x86 || arch == "aarch64" {
         let mut deb = build(&root);
         deb.opt_level(2)
             .debug(true)
@@ -91,7 +93,10 @@ fn main() {
             .define("_FORTIFY_SOURCE", "2");
         speed_copy_of(&deb, "deb");
         let mut v3 = build(&root);
-        v3.opt_level(3).flag("-march=x86-64-v3");
+        v3.opt_level(3);
+        if x86 {
+            v3.flag("-march=x86-64-v3");
+        }
         speed_copy_of(&v3, "v3");
     }
     println!("cargo:rerun-if-changed=build.rs");

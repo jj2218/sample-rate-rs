@@ -1,6 +1,6 @@
 //! `process` never allocates: a new converter holds everything it needs, the polyphase table
-//! included; `convert` builds that only for a ratio of 1 or more. Its own test binary: the table
-//! is a process-wide static that other tests would fill first.
+//! included where it reads one; `convert` builds that only for a ratio of 1 or more. Its own test
+//! binary: the table is a process-wide static that other tests would fill first.
 #![allow(unsafe_code)] // a counting global allocator: forwards to `System`
 
 use sample_rate::{ConverterType, Resampler, convert};
@@ -45,6 +45,9 @@ fn process_never_allocates() {
         // The first conversion down allocates what the next one does: no table.
         let down = || allocs(|| convert(&[0.25; 1000], 48000, 16000, conv, 1)).0;
         assert_eq!(down(), down(), "{conv:?}: convert built the table");
+        // nor does a new converter of 3 channels, which reads none
+        let three = || allocs(|| Resampler::new(conv, 3).is_ok()).0;
+        assert_eq!(three(), three(), "{conv:?}: 3 channels built the table");
         for ch in [1usize, 2, 3, 4, 6, 8] {
             let Ok(mut r) = Resampler::new(conv, ch) else {
                 continue; // a sinc converter compiled out

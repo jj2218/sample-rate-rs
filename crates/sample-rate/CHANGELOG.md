@@ -3,6 +3,23 @@
 One section per release, newest first. The release commit in the repository carries the
 section of each crate it releases.
 
+## 0.1.5 (2027-01-02)
+The output is unchanged, bit for bit.
+
+Added
+- `no_std` (with `alloc`): without the new default feature `std`, which adds the polyphase tables
+  and the processor's rounding instruction.
+
+**If you already use `default-features = false`** to pick converters, add `std` (`features =
+["std", "sinc-fastest"]`): without it ratios of 1 and more are slower, above all without AVX2.
+
+Changed
+- At ratios of 1 and more, 6 channels need 11–19% fewer instructions on aarch64 (0.1.4 had made the
+  fastest converter slower there).
+- `Resampler::new` builds the polyphase table only for 1, 2, 4, 6 and 8 channels, which read it.
+- Documentation: how much input a sinc converter takes in and what a player does about it, debug
+  builds, coming from `samplerate` and `libsamplerate-sys`, `rubato` measured in both directions.
+
 ## 0.1.4 (2027-01-01)
 The output is unchanged, bit for bit.
 

@@ -1,6 +1,8 @@
 //! The linear interpolator (`src_linear.c`) and the zero-order hold (`src_zoh.c`): the same
 //! state (`LINEAR_DATA` = `ZOH_DATA`) and loop, different output.
 
+use alloc::{vec, vec::Vec};
+
 use crate::{Common, Data, Error, Hit, hit, is_bad_src_ratio, ramp, split_index};
 
 /// `SRC_MIN_RATIO_DIFF`.
@@ -168,7 +170,7 @@ fn lerp<const CH: usize>(out: &mut [f32], prev: &[f32], x: &[f32], t: f64) {
     } else {
         let (prev, x): (&[f32; CH], &[f32; CH]) = (prev.try_into().unwrap(), x.try_into().unwrap());
         let (prev, x) = (*prev, *x);
-        let r: [f32; CH] = std::array::from_fn(|c| one(prev[c], x[c]));
+        let r: [f32; CH] = core::array::from_fn(|c| one(prev[c], x[c]));
         out.copy_from_slice(&r);
     }
 }

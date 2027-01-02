@@ -94,7 +94,22 @@ at 8 channels 2.57–2.79× vs deb, 1.54–1.67× vs v3 (0.1.1; 0.1.0: 0.95–0.
 1.18–2.23× vs v3. Without AVX2 (the portable build: `--cfg portable`, cycles, 2026-11-21, 1
 and 2 channels): the sinc converters 1.03–1.11× vs deb, zero-order hold and linear 1.31–1.71×.
 That was before the portable polyphase kernel, which needs 0.40–0.71× the instructions at ratios
-of 1 and more. aarch64: unmeasured.
+of 1 and more.
+
+On aarch64 (GitHub's `ubuntu-24.04-arm` runner, a shared VM: the ratios count; Neoverse-N2, gcc
+13.3, medians of 3 runs, 2027-01-01) Rust runs that portable kernel; "deb" is the same flags, "O3"
+plain `-O3` (NEON and FMA are the baseline there, and gcc contracts both builds). The sum of all
+modes: 1.68× vs deb, 1.42× vs O3 (a second run 1.64×, 1.40×). Slower than the C: the medium and
+fastest sinc at 4 channels, at 6 channels against O3, and zero-order hold and linear in mono
+against deb.
+
+| vs deb / vs O3 | 1 channel | 2 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|
+| best sinc | 2.85 / 3.06× | 2.34 / 2.37× | 1.61 / 1.71× | 1.46 / 1.05× | 2.07 / 1.56× |
+| medium sinc | 1.34 / 1.34× | 1.25 / 1.25× | 0.89 / 0.95× | 1.30 / 0.74× | 1.80 / 1.17× |
+| fastest sinc | 1.08 / 1.08× | 1.05 / 1.05× | 0.84 / 0.88× | 1.19 / 0.72× | 1.62 / 1.06× |
+| zero-order hold | 0.88 / 1.01× | 0.99 / 1.00× | 1.08 / 1.17× | 1.26 / 1.32× | 1.34 / 1.16× |
+| linear | 0.91 / 1.02× | 1.04 / 1.04× | 1.47 / 1.19× | 2.00 / 1.38× | 2.09 / 1.30× |
 
 ## Defects found in the C (libsamplerate 0.2.2; each absent in the Rust port)
 Each: **the defect**: its effect. Found: how. Rust: how the port avoids it.

@@ -1,6 +1,7 @@
 //! FFI to libsamplerate 0.2.2, used only as a test and benchmark oracle (strict IEEE float:
-//! `build.rs`). The crate root is the strict copy; on x86-64 `deb` (Debian's flags) and `v3`
-//! (`-O3 -march=x86-64-v3`) are the speed bar. Signatures mirror `include/samplerate.h`.
+//! `build.rs`). The crate root is the strict copy; `deb` (Debian's flags) and `v3` (`-O3
+//! -march=x86-64-v3`; on aarch64 `-O3`) are the speed bar. Signatures mirror
+//! `include/samplerate.h`.
 
 /// The workbench's `.cache/` (the main checkout's from a git worktree): the downloads.
 pub const CACHE_DIR: &str = env!("CACHE_DIR");
@@ -244,13 +245,14 @@ mod strict {
 }
 pub use strict::*;
 
-/// libsamplerate built with Debian's flags (x86-64; the speed bar).
+/// libsamplerate built with Debian's flags (the speed bar).
 #[cfg(lsr_deb)]
 pub mod deb {
     api!("deb_");
 }
 
-/// libsamplerate at `-O3 -march=x86-64-v3` (x86-64; the fastest C, contracted: not exact).
+/// libsamplerate at `-O3 -march=x86-64-v3`, on aarch64 `-O3` (the fastest C, contracted: not
+/// exact).
 #[cfg(lsr_v3)]
 pub mod v3 {
     api!("v3_");
@@ -301,7 +303,9 @@ pub const DEB: Option<Api> = None;
 /// SIGILL).
 #[must_use]
 pub fn v3() -> Option<Api> {
-    #[cfg(lsr_v3)]
+    #[cfg(all(lsr_v3, target_arch = "aarch64"))]
+    return Some(api_of!(v3));
+    #[cfg(all(lsr_v3, target_arch = "x86_64"))]
     if std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("fma")
         && std::arch::is_x86_feature_detected!("bmi2")
@@ -313,6 +317,7 @@ pub fn v3() -> Option<Api> {
     {
         return Some(api_of!(v3));
     }
+    #[cfg(not(all(lsr_v3, target_arch = "aarch64")))]
     None
 }
 

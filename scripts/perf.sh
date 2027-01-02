@@ -5,7 +5,8 @@
 # charged to its innermost codec function outside basic_op, so code inlined into the AVX2
 # copies and Decoder::decode still ranks as its own function (operators count to their caller).
 # CRATE= (the first codec present), BENCH=dec|enc (enc; all: both codecs × sides), BENCH_MODE=<mode>, TOP= (10),
-# PERF_REPS= (3); C=1 (lc3): also liblc3's distribution build ranked, per stage against the Rust;
+# PERF_REPS= (3; 30 for a decoder on generated speech, whose setup encodes it: 5 passes' time);
+# C=1 (lc3): also liblc3's distribution build ranked, per stage against the Rust;
 # FN=<name substring>: that function's cost per source line instead (inlined
 # callees' lines included). Two builds: runtime AVX2 dispatch and portable (--cfg portable).
 # The header gives the Rust codec's share of the samples (the C baseline runs in the same binary);
@@ -19,12 +20,13 @@ crate=${CRATE:-$(first_codec)} side=${BENCH:-enc}
 perf=$(find_perf)
 [ -n "$perf" ] || { echo "perf: no working perf (container: --cap-add=PERFMON, linux-perf; host: perf_event_paranoid <= 2)" >&2; exit 1; }
 ev=$(perf_events cycles)
+reps=3; [ "${BENCH_INPUT:-}/$side" != generated/dec ] || reps=30
 for build in avx2 portable; do
     flags=${RUSTFLAGS:-} dir=$PWD/target
     [ $build = portable ] && flags="$flags --cfg portable" dir=$PWD/target/portable  # as just test/bench
     exe=$(RUSTFLAGS=$flags CARGO_TARGET_DIR=$dir bench_exe "$crate")
     [ -x "$exe" ] || { echo "perf: could not build the $build benchmark" >&2; exit 1; }
-    BENCH=$side BENCH_REPS=${PERF_REPS:-3} taskset -c "$CPU" \
+    BENCH=$side BENCH_REPS=${PERF_REPS:-$reps} taskset -c "$CPU" \
         "$perf" record -q -e "$ev" -F 4999 -o target/perf.data "$exe" >/dev/null 2>&1
     "$perf" script -i target/perf.data -F ip,sym,symoff,dso 2>/dev/null |
         python3 -I -c '

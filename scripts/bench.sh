@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # CRATE=<crate> (default the first codec present): which codec (lc3: vs liblc3's distribution and strict builds). Build its benchmark once and run it pinned to one core (less noise on laptops).
+# RUNS=<n>: the table's medians over n runs (what RESULTS records: 3).
+# BENCH_INPUT=generated (amr-nb, amr-wb): generated speech, no 3GPP downloads needed.
 # BENCH=kern: ns per call of the hot encoder kernels, Rust vs C (an ignored lib test).
 # AB=<git ref>: that ref (A) vs the working tree (B; B=<git ref>: that ref instead, e.g. two
 # `git stash create` snapshots of consecutive steps), 3 runs per side in the order A B, B A, A B,
@@ -174,4 +176,23 @@ if [ "${BENCH:-}" = kern ]; then
 fi
 exe=$(bench_exe "$crate")
 [ -x "$exe" ] || { echo "bench: could not locate the benchmark binary" >&2; exit 1; }
-taskset -c "$CPU" "$exe"
+[ "${RUNS:-1}" -gt 1 ] || exec taskset -c "$CPU" "$exe"
+# RUNS=<n>: n runs, every number of the table its median over them
+for _ in $(seq "$RUNS"); do taskset -c "$CPU" "$exe" || exit 1; done | awk -v runs="$RUNS" '
+    { line[NR] = $0 }
+    END { n = NR / runs; if (n != int(n)) { print "bench: the runs differ in length" > "/dev/stderr"; exit 1 }
+        for (i = 1; i <= n; i++) {
+            rest = line[i]; out = ""; f = 0
+            while (match(rest, /[^ ]+/)) {
+                pad = RSTART - 1; w = RLENGTH; tok = substr(rest, RSTART, w); rest = substr(rest, RSTART + w); f++
+                if (tok ~ /^[0-9]+\.[0-9]+x?$/) {
+                    x = sub(/x$/, "", tok) ? "x" : ""; d = length(tok) - index(tok, ".")
+                    for (r = 0; r < runs; r++) { split(line[i + r * n], t, " "); v[r] = t[f] + 0 }
+                    for (a = 1; a < runs; a++) { k = v[a]; for (b = a - 1; b >= 0 && v[b] > k; b--) v[b + 1] = v[b]; v[b + 1] = k }
+                    tok = sprintf("%.*f%s", d, v[int((runs - 1) / 2)], x)
+                }
+                out = out sprintf("%*s", pad + w, tok)
+            }
+            print out rest
+        }
+        print "(medians of " runs " runs)" }'

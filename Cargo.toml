@@ -18,8 +18,10 @@ missing_debug_implementations = "warn"
 # `--cfg portable` compiles out every runtime dispatch (the AVX2 copies in `src/simd.rs`);
 # with it, `--cfg no_intrinsics` also the baseline kernels (AMR-NB: SSE2; LC3: SSE2, NEON): their portable
 # bodies run (`just test`; alone it leaves the AVX2 dispatch in).
+# `--cfg no_avx2`: the AVX2 detection answers no: the shipped build on a CPU without it (`just test`).
+# `--cfg generated_input`: the AMR benches on generated speech (`BENCH_INPUT=generated`).
 # `--cfg codec_stages`: each codec's stage timers (`BENCH=stages just bench`).
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(portable)", "cfg(no_intrinsics)", "cfg(codec_stages)", "cfg(oracle)", "cfg(fuzzing)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(portable)", "cfg(no_intrinsics)", "cfg(no_avx2)", "cfg(codec_stages)", "cfg(oracle)", "cfg(fuzzing)", "cfg(generated_input)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

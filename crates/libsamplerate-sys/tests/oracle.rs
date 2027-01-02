@@ -106,7 +106,8 @@ fn hashes(api: lsr::Api) -> Vec<u64> {
 #[cfg(lsr_v3)]
 const CONTRACTED: [usize; 4] = [51, 55, 56, 59];
 
-/// The toolchain the speed copies' relation to strict was measured with (`env!("C_TOOLCHAIN")`).
+/// The toolchain the speed copies' relation to strict was measured with (`env!("C_TOOLCHAIN")`),
+/// on x86-64 (on aarch64 gcc contracts the Debian flags too).
 #[cfg(any(lsr_deb, lsr_v3))]
 const SPEED_TOOLCHAIN: &str = "gcc 12.2.0, glibc 2.36";
 
@@ -124,7 +125,8 @@ fn oracle_hashes() {
     // The speed copies' outputs (no strictness) hold on the toolchain they were measured with;
     // elsewhere their relation to strict is printed, not asserted.
     #[cfg(any(lsr_deb, lsr_v3))]
-    let measured = option_env!("C_TOOLCHAIN") == Some(SPEED_TOOLCHAIN);
+    let measured =
+        cfg!(target_arch = "x86_64") && option_env!("C_TOOLCHAIN") == Some(SPEED_TOOLCHAIN);
     #[cfg(lsr_deb)]
     {
         let same = hashes(lsr::DEB.unwrap()) == strict;
@@ -145,14 +147,14 @@ fn oracle_hashes() {
         let diff: Vec<usize> = (0..60).filter(|&i| v3[i] != strict[i]).collect();
         assert!(
             diff == CONTRACTED || !measured,
-            "the x86-64-v3 copy is not the contracted build: {diff:?} ({SPEED_TOOLCHAIN})"
+            "the v3 copy is not the contracted build: {diff:?} ({SPEED_TOOLCHAIN})"
         );
         line += &format!(", v3 differs in {diff:?}");
     }
     #[cfg(any(lsr_deb, lsr_v3))]
     if !measured {
         line += &format!(
-            " (built with {:?}, measured with {SPEED_TOOLCHAIN})",
+            " (built with {:?}, measured with {SPEED_TOOLCHAIN} on x86-64)",
             option_env!("C_TOOLCHAIN")
         );
     }

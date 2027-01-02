@@ -1,10 +1,10 @@
 //! Converter speed: Rust vs libsamplerate 0.2.2 built with Debian's flags ("deb": `-O2`, what
-//! distro users link; the speed bar) and at `-O3 -march=x86-64-v3` ("v3": the fastest C,
-//! contracted), from `libsamplerate-sys`. Each mode is one converter × channel count (`best1`
-//! … `lin8`: 1, 2, 4, 6, 8 channels): 2 s of 44.1 kHz noise plus a sine converted to 48 kHz
-//! (`BENCH_RATIO`: another ratio) through the full API (`src_process`), 1024 input frames per
-//! call, then flushed (`end_of_input`). The Rust output is asserted equal to the strict C's
-//! first. Columns after Rust/deb (which `just bench`'s `AB=` reads) only append.
+//! distro users link; the speed bar) and at `-O3 -march=x86-64-v3`, on aarch64 `-O3` ("v3": the
+//! fastest C, contracted), from `libsamplerate-sys`. Each mode is one converter × channel count
+//! (`best1` … `lin8`: 1, 2, 4, 6, 8 channels): 2 s of 44.1 kHz noise plus a sine converted to 48
+//! kHz (`BENCH_RATIO`: another ratio) through the full API (`src_process`), 1024 input frames per
+//! call, then flushed (`end_of_input`). The Rust output is asserted equal to the strict C's first.
+//! Columns after Rust/deb (which `just bench`'s `AB=` reads) only append.
 //! `BENCH_MODE=<mode>`: one mode. Run via `CRATE=sample-rate just bench` (pins one core).
 //! Prints ms per pass (best of BENCH_REPS, default 15, and of as many more as fit 0.25 s) and
 //! the Rust side's input Msamples/s per channel.
